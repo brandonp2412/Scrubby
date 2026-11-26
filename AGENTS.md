@@ -11,3 +11,10 @@
   2. `flutter analyze`
   3. `flutter test`
 - Do not report work as completed while any of these checks are failing. Fix failures caused by the work; if a required check cannot be run, explicitly report why.
+
+# Release notes
+- Before publishing, inspect changes since the last published release, including the diff, not just commit titles. Write concise plain-English notes about actual user-visible changes.
+- Commit the notes as release-notes/<version>.txt (without a v prefix), using at most 500 characters. Never use raw commit subjects, unverified claims, or generic placeholder text. Prepare notes before triggering the release workflow.
+- The release workflow uses the same notes for supported release destinations. Do not publish an extra release solely because release automation changed. Do not rewrite historical releases.
+- Scheduled releases wait for handwritten notes for the next version; the existing release cadence still applies.
+- Update the next version’s notes whenever you commit user-visible changes so scheduled releases have an accurate summary.
