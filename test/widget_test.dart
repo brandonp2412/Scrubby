@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/material.dart';
@@ -11,6 +12,7 @@ import 'package:http/testing.dart';
 import 'package:scrubby/main.dart';
 import 'package:scrubby/core/app_state.dart';
 import 'package:scrubby/core/home_assistant.dart';
+import 'package:scrubby/core/map_edit.dart';
 import 'package:scrubby/core/notifications.dart';
 import 'package:scrubby/screens/dashboard_shell.dart';
 import 'package:scrubby/screens/home_page.dart';
@@ -19,8 +21,230 @@ import 'package:scrubby/screens/schedules_page.dart';
 import 'package:scrubby/screens/settings_page.dart';
 import 'package:scrubby/widgets/shared.dart';
 
+class _MapEditorFixture extends AppState {
+  int opens = 0;
+  Completer<DreameMapData>? pendingEdit;
+  MapEdit? lastEdit;
+  @override
+  Future<DreameMapData> editDreameMap(
+    String entityId,
+    DreameMapData before,
+    MapEdit edit,
+  ) {
+    lastEdit = edit;
+    return (pendingEdit = Completer<DreameMapData>()).future;
+  }
+
+  @override
+  Future<DreameMapData> prepareDreameMapEdit(
+    String entityId,
+    String? floorId,
+  ) async {
+    opens++;
+    return vacuum.dreameMap!;
+  }
+}
+
 void main() {
   setUp(() => FlutterSecureStorage.setMockInitialValues({}));
+
+  testWidgets('map shows loading until the first frame arrives', (
+    tester,
+  ) async {
+    final state = AppState()..startDemo();
+    addTearDown(state.dispose);
+    final vacuum = state.vacuum;
+    state.vacuums[state.selectedVacuum] = VacuumEntity(
+      entityId: vacuum.entityId,
+      name: vacuum.name,
+      state: vacuum.state,
+      battery: vacuum.battery,
+      mapLoading: true,
+    );
+    await tester.binding.setSurfaceSize(const Size(1200, 1000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: HomePage(state: state, onOpenSettings: () {}),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('Loading map…'), findsOneWidget);
+    expect(find.text('Map currently unavailable'), findsNothing);
+    state.vacuums[state.selectedVacuum] = vacuum;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: HomePage(key: UniqueKey(), state: state, onOpenSettings: () {}),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('Loading map…'), findsNothing);
+  });
+
+  testWidgets('draws cached Dreame geometry and labels the tapped room', (
+    tester,
+  ) async {
+    final state = AppState()..startDemo();
+    addTearDown(state.dispose);
+    final vacuum = state.vacuum;
+    state.vacuums[state.selectedVacuum] = VacuumEntity(
+      entityId: vacuum.entityId,
+      name: vacuum.name,
+      state: vacuum.state,
+      battery: vacuum.battery,
+      mapImage: Uint8List.fromList(
+        utf8.encode(
+          jsonEncode({
+            'size': [100, 200, 100, 200, 4, 4, 50, 90],
+            'data': {
+              '3': [0, 0, 4, 0, 1, 4, 0, 2, 4, 0, 3, 4],
+            },
+            'segments': [
+              [3, 200, 300],
+            ],
+            'robot_position': [200, 300, 90],
+          }),
+        ),
+      ),
+    );
+    await tester.binding.setSurfaceSize(const Size(1200, 1000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: HomePage(state: state, onOpenSettings: () {}),
+        ),
+      ),
+    );
+    expect(find.text('Live position unavailable'), findsOneWidget);
+    final preview = find.byKey(const ValueKey('home-map-preview'));
+    expect(find.text('Bedroom'), findsOneWidget);
+    await tester.ensureVisible(preview);
+    await tester.tapAt(tester.getTopLeft(preview) + const Offset(15, 15));
+    await tester.pumpAndSettle();
+    final map = find.descendant(
+      of: find.byType(InteractiveViewer),
+      matching: find.byWidgetPredicate(
+        (widget) => widget is CustomPaint && widget.isComplex,
+      ),
+    );
+    expect(map, findsOneWidget);
+    await tester.tapAt(tester.getCenter(map));
+    await tester.pumpAndSettle();
+    expect(find.text('Rename room'), findsOneWidget);
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller!.text,
+      'Bedroom',
+    );
+  });
+
+  testWidgets(
+    'map opens editor, labels immediately rename, save is optimistic',
+    (tester) async {
+      final state = _MapEditorFixture()..startDemo();
+      addTearDown(state.dispose);
+      final vacuum = state.vacuum;
+      state.vacuums[state.selectedVacuum] = VacuumEntity(
+        entityId: vacuum.entityId,
+        name: vacuum.name,
+        state: 'docked',
+        battery: 80,
+        mapImage: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'saved_map_id': 32,
+              'size': [0, 0, 0, 0, 12, 12, 50, 0],
+              'data': {
+                '3': [
+                  for (var y = 0; y < 12; y++) ...[0, y, 12],
+                ],
+              },
+              'segments': [
+                [3, 300, 300],
+              ],
+              'detected_carpets': [
+                [300, 0, 600, 0, 600, 600, 300, 600],
+              ],
+            }),
+          ),
+        ),
+      );
+      await tester.binding.setSurfaceSize(const Size(1200, 1000));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HomePage(state: state, onOpenSettings: () {}),
+          ),
+        ),
+      );
+      final preview = find.byKey(const ValueKey('home-map-preview'));
+      await tester.ensureVisible(preview);
+      expect(find.byIcon(Icons.fullscreen), findsNothing);
+      await tester.tap(find.text('Bedroom', findRichText: true));
+      await tester.pumpAndSettle();
+      expect(find.text('Rename room'), findsOneWidget);
+      expect(state.opens, 0);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      await tester.tapAt(tester.getTopLeft(preview) + const Offset(15, 15));
+      await tester.pumpAndSettle();
+      expect(find.text('Split by carpet'), findsOneWidget);
+      expect(find.text('Edit map'), findsOneWidget);
+      expect(state.opens, 0);
+      await tester.tap(find.text('Bedroom', findRichText: true));
+      await tester.pumpAndSettle();
+      expect(find.text('Rename room'), findsOneWidget);
+      await tester.enterText(find.byType(TextField), 'Lounge');
+      await tester.tap(find.text('Save name'));
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.text('Lounge', findRichText: true), findsOneWidget);
+      expect(state.lastEdit?.name, 'Lounge');
+      expect(find.text('Syncing with Dreame…'), findsOneWidget);
+      state.pendingEdit!.completeError(const FormatException('Test failure'));
+      await tester.pumpAndSettle();
+      expect(find.text('Bedroom', findRichText: true), findsOneWidget);
+      expect(find.text('Test failure'), findsOneWidget);
+      await tester.tap(find.text('Split by carpet'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Split room'));
+      await tester.pumpAndSettle();
+      expect(state.lastEdit?.kind, MapEditKind.split);
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.text('Syncing with Dreame…'), findsOneWidget);
+      final updated = DreameMapData.fromBytes(
+        Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'saved_map_id': 32,
+              'size': [0, 0, 0, 0, 12, 12, 50, 0],
+              'data': {
+                '3': [
+                  for (var y = 0; y < 12; y++) ...[0, y, 5],
+                ],
+                '7': [
+                  for (var y = 0; y < 12; y++) ...[5, y, 7],
+                ],
+              },
+              'segments': [
+                [3, 125, 300],
+                [7, 425, 300],
+              ],
+            }),
+          ),
+        ),
+      )!;
+      state.pendingEdit!.complete(updated);
+      await tester.pumpAndSettle();
+      expect(find.text('Room 7', findRichText: true), findsOneWidget);
+      expect(find.text('Edit map'), findsOneWidget);
+    },
+  );
 
   testWidgets('shows Home Assistant connection screen', (
     WidgetTester tester,
@@ -1176,7 +1400,12 @@ void main() {
           'Bearer test-token',
         );
         mapFetches++;
-        return http.Response.bytes([mapFetches], HttpStatus.ok);
+        return http.Response.bytes([
+          ...base64Decode(
+            'iVBORw0KGgoAAAANSUhEUgAAAPAAAACgEAIAAADtKapxAAADeklEQVR42u3csU7qYBiA4faEC2D3RlxIXIxxdWI3JkwOUobKIAzSBR2cTIw7k6sxLiQuXATrvzh5B3XwDC4YagELfZ7JSFuSj79vmkIahxDCfB4BUDH/jABAoAEQaACBBkCgAeqlscxGp53h6LxrWPyVx/ury7ubMkewhtnGte0KGqCiBBpAoAEoomEErFucxWdx9vM2eZo/5KlZsV3r+Wvd/rzCy6ztFQR6nA3648zHRhlJNIiSP3t3a5hfyqJ+lK1vbbvFAVBRAg0g0AAINIBAAyDQAAINgEADINAAAg2AQAMINAACDYBAAwg0AMV5YD9bYNJ+OX66LXWIZtQyRwQaVu61OWtNgzkg0FA5hx/7bwd7Eo9AQ+W0J0fPJxelAt2ZjaZdk2S7+JIQQKABEGgAgQZAoAEEGgCBBkCgAQQaAIEGEGgABBoAgQYQaAAEGkCgARBoAIEGQKABEGgAgQZAoAEEGgCBBkCgAQQaAIEGEGgABBpAoAEQaAAEGkCgARBoAIEGQKABEGgAgQZAoAEEGgCBBqi9RvlDJOngOkmNku3Vi4bvvYWv5mn+kP9f4XEWn8XZz9tAhQIN2275vAoxm+QWB4BAAyDQADsgDiGE+bzOI5i0X46fbl+bs9Y0HH7svx3stSdHzycXFgfgChoAgQYQaAAEGkCgARBoAJb6md1pZzg67xrWbni8v7q8uym6lzUAmz8fXUEDVJRAAwg0AEV43OhWWvRU4i8eiQmrOpsWnVPL7FX+fFxBoMfZoD/OfMzVkUSDKNnoO1oD7Lgs6kfZ5s9HtzgAKkqgAQQaAIEGEGgABBpAoAEQaAAEGkCgARBoAIEGQKABEGgAgQZAoAEEGgCBBhBoAAQaAIEGEGgABBpAoAEQaAAEGkCgAfithhHUzaT9cvx0W3i3ZtQyOxBo1uq1OWtNgzmAQFM5hx/7bwd7sg4CTeW0J0fPJxeFA92ZjaZd04NN8iUhgEADINAAAg2AQAMINAACDYBAAwg0AAININAACDQAAg0g0AAINIBAAyDQAAINgEADINAAAg2AQAMINAACDYBAAwg0AAININAACDRAjTXKHyJJB9dJapR11ouG770C2+dp/pCncRafxdmiV7/+/r7N9/+DQEOB4K5jL1GmztziABBoAAQaYAfEIYQwnxsEgCtoAAQaQKABEGiAuvgEJoTWvwdNdZkAAAAASUVORK5CYII=',
+          ),
+          mapFetches,
+        ], HttpStatus.ok);
       });
       server.listen((request) async {
         final socket = await WebSocketTransformer.upgrade(request);
@@ -1326,33 +1555,37 @@ void main() {
       final liveUpdate = client.vacuumUpdates.firstWhere(
         (vacuums) =>
             vacuums.single.state == 'cleaning' &&
-            vacuums.single.mapImage?.first == 1,
+            vacuums.single.mapImage?.last == 1,
       );
       final notification = client.notificationUpdates.first;
       sendEvent.complete();
       await eventSent.future;
       final updated = (await liveUpdate).single;
       expect(updated.state, 'cleaning');
-      expect(updated.mapImage, [1]);
+      expect(updated.mapImage!.last, 1);
       expect((await notification).body, 'Left wheel blocked');
 
       // Camera refreshes happen independently of initial state fetch.
       final catchup = client.vacuumUpdates.firstWhere(
-        (vacuums) => vacuums.single.mapImage?.first == 3,
+        (vacuums) => vacuums.single.mapImage?.last == 3,
       );
       client.refreshMaps();
       expect(
-        (await catchup.timeout(const Duration(seconds: 3))).single.mapImage,
-        [3],
+        (await catchup.timeout(
+          const Duration(seconds: 3),
+        )).single.mapImage!.last,
+        3,
       );
       expect(mapFetches, 3);
       // If camera events stop mid-clean, a slower poll still advances the map.
       final fallback = client.vacuumUpdates.firstWhere(
-        (vacuums) => vacuums.single.mapImage?.first == 4,
+        (vacuums) => vacuums.single.mapImage?.last == 4,
       );
       expect(
-        (await fallback.timeout(const Duration(seconds: 3))).single.mapImage,
-        [4],
+        (await fallback.timeout(
+          const Duration(seconds: 3),
+        )).single.mapImage!.last,
+        4,
       );
       expect(mapFetches, 4);
     },
@@ -1944,51 +2177,61 @@ void main() {
     },
   );
 
-  testWidgets(
-    'saving a map room label keeps its controller alive through dismissal',
-    (WidgetTester tester) async {
-      final state = AppState(secureStorage: const _FakeSecureStorage())
-        ..startDemo();
-      state.mapRoomLabels.clear();
-      state.vacuums = [
-        VacuumEntity(
-          entityId: state.vacuums[0].entityId,
-          name: state.vacuums[0].name,
-          state: state.vacuums[0].state,
-          battery: state.vacuums[0].battery,
-          mapImage: base64Decode(
-            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+  testWidgets('fallback preview supports local labels', (
+    WidgetTester tester,
+  ) async {
+    final state = AppState()..startDemo();
+    addTearDown(state.dispose);
+    state.mapRoomLabels.clear();
+    final vacuum = state.vacuum;
+    state.vacuums = [
+      VacuumEntity(
+        entityId: vacuum.entityId,
+        name: vacuum.name,
+        state: vacuum.state,
+        battery: vacuum.battery,
+        mapImage: Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'size': [0, 0, 0, 0, 4, 4, 50, 0],
+              'data': {
+                '1': [0, 0, 4, 0, 1, 4, 0, 2, 4, 0, 3, 4],
+              },
+              'segments': [
+                [1, 100, 100, 0, base64Encode(utf8.encode('Galley'))],
+              ],
+            }),
           ),
         ),
-      ];
-      await tester.binding.setSurfaceSize(const Size(800, 900));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: HomePage(state: state, onOpenSettings: () {}),
+      ),
+    ];
+    await tester.binding.setSurfaceSize(const Size(800, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ListenableBuilder(
+            listenable: state,
+            builder: (context, _) =>
+                HomePage(state: state, onOpenSettings: () {}),
           ),
         ),
-      );
+      ),
+    );
+    expect(find.byTooltip('Name a room'), findsNothing);
+    final room = find.text('Room 1');
+    await tester.ensureVisible(room);
+    await tester.tap(room);
+    await tester.pumpAndSettle();
+    expect(find.byType(DropdownButtonFormField<String>), findsNothing);
+    await tester.enterText(find.byType(TextField), 'Kitchen');
+    await tester.tap(find.text('Save name'));
+    await tester.pumpAndSettle();
 
-      expect(find.byTooltip('Name a room'), findsNothing);
-      expect(find.byTooltip('Zoom in'), findsNothing);
-      await tester.tap(find.bySemanticsLabel('Open map full screen'));
-      await tester.pumpAndSettle();
-
-      expect(find.text('Orbit map'), findsOneWidget);
-      expect(find.byTooltip('Zoom in'), findsOneWidget);
-      await tester.tap(find.byTooltip('Name a room'));
-      await tester.pumpAndSettle();
-      expect(tester.testTextInput.hasAnyClients, isFalse);
-      await tester.enterText(find.bySemanticsLabel('Display name'), 'Kitchen');
-      await tester.tap(find.text('Add label'));
-      await tester.pumpAndSettle();
-
-      expect(state.mapRoomLabels.single.name, 'Kitchen');
-      expect(tester.takeException(), isNull);
-    },
-  );
+    expect(state.mapRoomLabels.single.segmentId, '1');
+    expect(find.text('Kitchen'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('asks for confirmation before logging out', (
     WidgetTester tester,

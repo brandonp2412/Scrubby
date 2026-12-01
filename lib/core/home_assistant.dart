@@ -1,12 +1,216 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:http/http.dart' as http;
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../logging.dart';
+import 'map_edit.dart';
+
+/// The Dreame integration's compressed floor grid and map coordinates.
+class DreameMapData {
+  DreameMapData._(
+    this.json,
+    this.layers,
+    this.bounds,
+    this.grid,
+    this.rotation,
+  );
+
+  static final _decoded = Expando<DreameMapData>();
+  final Map<String, dynamic> json;
+  final Map<int, List<int>> layers;
+  late final List<int> carpetRuns = List<int>.from(
+    (json['data'] as Map)['512'] as List? ?? const [],
+  );
+  final ui.Rect bounds;
+  final double grid;
+  final int rotation;
+
+  String? get floorId => (json['saved_map_id'] ?? json['map_id'])?.toString();
+
+  static DreameMapData? fromBytes(Uint8List? bytes) {
+    if (bytes == null || bytes.isEmpty || bytes.first != 123) return null;
+    final cached = _decoded[bytes];
+    if (cached != null) return cached;
+    try {
+      final json = jsonDecode(utf8.decode(bytes));
+      if (json is! Map<String, dynamic> || json['empty_map'] == true) {
+        return null;
+      }
+      final size = json['size'] as List;
+      final width = size[4] as int;
+      final height = size[5] as int;
+      final grid = (size[6] as num).toDouble();
+      if (width <= 0 || height <= 0 || grid <= 0 || width * height > 4000000) {
+        return null;
+      }
+      final layers = <int, List<int>>{};
+      var left = width;
+      var bottom = height;
+      var right = 0;
+      var top = 0;
+      for (final entry in (json['data'] as Map).entries) {
+        final type = int.tryParse(entry.key.toString());
+        if (type == null || type <= 0 || type > 255) continue;
+        final runs = List<int>.from(entry.value as List);
+        if (runs.length % 3 != 0) return null;
+        for (var i = 0; i < runs.length; i += 3) {
+          final x = runs[i], y = runs[i + 1], end = x + runs[i + 2];
+          if (x < 0 || y < 0 || y >= height || end <= x || end > width) {
+            return null;
+          }
+          if (x < left) left = x;
+          if (y < bottom) bottom = y;
+          if (end > right) right = end;
+          if (y + 1 > top) top = y + 1;
+        }
+        layers[type] = runs;
+      }
+      if (left >= right || bottom >= top) return null;
+      final map = DreameMapData._(
+        json,
+        layers,
+        ui.Rect.fromLTRB(
+          left.toDouble(),
+          bottom.toDouble(),
+          right.toDouble(),
+          top.toDouble(),
+        ),
+        grid,
+        (size[7] as num).round(),
+      );
+      _decoded[bytes] = map;
+      return map;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  ui.Offset? point(List values, [int index = 0]) {
+    if (values.length < index + 2) return null;
+    final x = values[index], y = values[index + 1];
+    if (x is! num || y is! num) return null;
+    final size = json['size'] as List;
+    return ui.Offset(
+      (x - (size[0] as num)) / grid,
+      (y - (size[1] as num)) / grid,
+    );
+  }
+
+  List<int> devicePoint(ui.Offset point) {
+    final size = json['size'] as List;
+    return [
+      ((size[0] as num) + point.dx * grid).round(),
+      ((size[1] as num) + point.dy * grid).round(),
+    ];
+  }
+
+  bool sameRoomGeometry(DreameMapData other) {
+    if (floorId != other.floorId ||
+        grid != other.grid ||
+        !listEquals(
+          (json['size'] as List).take(2).toList(),
+          (other.json['size'] as List).take(2).toList(),
+        ) ||
+        roomCenters.length != other.roomCenters.length) {
+      return false;
+    }
+    // Cleaned and uncleaned cells can use different layer codes but share
+    // the same underlying segment ID. Normalize both before comparing.
+    Set<(int, int)> cells(DreameMapData map, String id) {
+      final result = <(int, int)>{};
+      for (final entry in map.layers.entries) {
+        if (entry.key >= 200 || (entry.key % 100).toString() != id) continue;
+        final runs = entry.value;
+        for (var i = 0; i < runs.length; i += 3) {
+          for (var x = runs[i]; x < runs[i] + runs[i + 2]; x++) {
+            result.add((x, runs[i + 1]));
+          }
+        }
+      }
+      return result;
+    }
+
+    for (final id in roomCenters.keys) {
+      if (!other.roomCenters.containsKey(id)) return false;
+      final a = cells(this, id), b = cells(other, id);
+      if (a.length != b.length || !a.containsAll(b)) return false;
+    }
+    return true;
+  }
+
+  Iterable<List> rows(String key) {
+    final value = json[key];
+    return value is List ? value.whereType<List>() : const [];
+  }
+
+  ui.Offset? position(String key) {
+    final value = json[key];
+    return value is List ? point(value) : null;
+  }
+
+  late final roomCenters = <String, ui.Offset>{
+    for (final room in rows('segments'))
+      if (room.firstOrNull != null && point(room, 1) != null)
+        room.first.toString(): point(room, 1)!,
+  };
+
+  /// Match the raster room to Home Assistant's floor-qualified segment ID.
+  /// Never choose a room from an ambiguous different floor by suffix alone.
+  String segmentIdForRoom(String roomId, Iterable<VacuumSegment> segments) {
+    final ids = segments.map((segment) => segment.id).toSet();
+    final floor = floorId;
+    final qualified = floor == null ? null : '${floor}_$roomId';
+    if (qualified != null && ids.contains(qualified)) return qualified;
+    if (ids.contains(roomId)) return roomId;
+    final composite = ids.where((id) => id.contains('_')).toList();
+    final floors = composite
+        .map((id) => id.substring(0, id.lastIndexOf('_')))
+        .toSet();
+    // Some integrations use a floor index rather than Dreame's saved-map ID.
+    // This is only safe when there is exactly one advertised floor.
+    if (floors.length == 1) {
+      final candidate = '${floors.single}_$roomId';
+      if (ids.contains(candidate)) return candidate;
+    }
+    return qualified ?? roomId;
+  }
+
+  String? roomName(String id) {
+    final room = rows('segments').firstWhere(
+      (room) => room.firstOrNull?.toString() == id,
+      orElse: () => const [],
+    );
+    final encoded = room.length > 4 ? room[4] : null;
+    if (encoded is! String || encoded.isEmpty) return null;
+    try {
+      final name = utf8.decode(base64Decode(encoded)).trim();
+      return name.isEmpty ? null : name;
+    } on FormatException {
+      return null;
+    }
+  }
+
+  String? roomAt(ui.Offset point) {
+    for (final entry in layers.entries) {
+      final id = entry.key % 100;
+      if (entry.key >= 200 || !roomCenters.containsKey('$id')) continue;
+      final runs = entry.value;
+      for (var i = 0; i < runs.length; i += 3) {
+        if (runs[i + 1] == point.dy.floor() &&
+            point.dx >= runs[i] &&
+            point.dx < runs[i] + runs[i + 2]) {
+          return '$id';
+        }
+      }
+    }
+    return null;
+  }
+}
 
 class VacuumEntity {
   const VacuumEntity({
@@ -17,6 +221,9 @@ class VacuumEntity {
     this.fanSpeed,
     this.fanSpeeds = const [],
     this.mapImage,
+    this.mapPositionFresh = false,
+    this.mapLoading = false,
+    this.mapIdentity,
     this.supportedFeatures = 0,
     this.manufacturer,
     this.model,
@@ -29,6 +236,10 @@ class VacuumEntity {
   final String? fanSpeed;
   final List<String> fanSpeeds;
   final Uint8List? mapImage;
+  final bool mapPositionFresh;
+  DreameMapData? get dreameMap => DreameMapData.fromBytes(mapImage);
+  final bool mapLoading;
+  final String? mapIdentity;
   final int supportedFeatures;
   final String? manufacturer;
   final String? model;
@@ -52,6 +263,9 @@ class VacuumEntity {
       fanSpeed: fanSpeed ?? this.fanSpeed,
       fanSpeeds: fanSpeeds,
       mapImage: mapImage,
+      mapPositionFresh: mapPositionFresh,
+      mapLoading: mapLoading,
+      mapIdentity: mapIdentity,
       supportedFeatures: supportedFeatures,
       manufacturer: manufacturer,
       model: model,
@@ -490,8 +704,11 @@ class HomeAssistantClient {
     this.token, {
     http.Client? httpClient,
     this.notificationOnly = false,
+    Map<String, Map<String, Uint8List>> cachedMapFrames = const {},
+    Map<String, String> cachedMapIdentities = const {},
     this.mapCatchupInterval = const Duration(seconds: 3),
     this.mapCatchupAttempts = 8,
+    this.scheduleCheckInterval = const Duration(seconds: 30),
     this.heartbeatInterval = const Duration(minutes: 2),
     this.heartbeatTimeout = const Duration(seconds: 15),
     this.connectionTimeout = const Duration(seconds: 12),
@@ -506,15 +723,32 @@ class HomeAssistantClient {
   }) : assert(reconnectDelays.isNotEmpty),
        assert(mapCatchupInterval > Duration.zero),
        assert(mapCatchupAttempts >= 0),
+       assert(scheduleCheckInterval > Duration.zero),
        baseUrl = url.trim().replaceFirst(RegExp(r'/$'), ''),
+       _mapFrames = {
+         for (final entry in cachedMapFrames.entries)
+           entry.key: Map.of(entry.value),
+       },
        _httpClient = httpClient ?? http.Client(),
-       _ownsHttpClient = httpClient == null;
+       _ownsHttpClient = httpClient == null {
+    for (final entry in cachedMapIdentities.entries) {
+      final image = _mapFrames[entry.key]?[entry.value];
+      if (image == null) continue;
+      _mapIdentities[entry.key] = entry.value;
+      _mapImages[entry.key] = image;
+    }
+  }
 
   final String baseUrl;
   final String token;
   final bool notificationOnly;
   final Duration mapCatchupInterval;
   final int mapCatchupAttempts;
+  final Duration scheduleCheckInterval;
+  final DateTime _scheduleMonitoringSince = DateTime.now().toUtc();
+  final Set<String> _reportedScheduleRuns = {};
+  Timer? _scheduleCheckTimer;
+  bool _checkingSchedules = false;
   final http.Client _httpClient;
   final bool _ownsHttpClient;
   final Duration heartbeatInterval;
@@ -529,9 +763,18 @@ class HomeAssistantClient {
   final Map<String, num> _lastPositiveCleanedArea = {};
   final Map<String, num> _lastPositiveCleaningTime = {};
   final Map<String, Uint8List> _mapImages = {};
+  final Set<String> _freshMapPositions = {};
+  final _mapClock = Stopwatch()..start();
+  final Map<String, (Object frame, Duration firstSeen)> _movingMapFrames = {};
+
+  final Map<String, String> _mapIdentities = {};
+  final Map<String, int> _mapIdentityEpochs = {};
+  final Map<String, Map<String, Uint8List>> _mapFrames;
+  Map<String, Map<String, Uint8List>> get cachedMapFrames => _mapFrames;
   final Map<String, String> _mapEntityIds = {};
   final Map<String, Timer> _mapRefreshTimers = {};
   final Set<String> _mapFetchesInFlight = {};
+  final Set<String> _mapFetchesAttempted = {};
   final Map<String, int> _mapRefreshVersions = {};
   final Map<String, int> _mapAppliedVersions = {};
   Timer? _mapCatchupTimer;
@@ -584,8 +827,7 @@ class HomeAssistantClient {
       final vacuum = VacuumEntity.fromJson(state);
       final battery = vacuum.battery ?? _findBattery(state, states);
       final mapEntity = _findMapEntity(state, states);
-      final mapEntityId = mapEntity?['entity_id'] as String?;
-      if (mapEntityId != null) _mapEntityIds[vacuum.entityId] = mapEntityId;
+      _syncMapIdentity(vacuum.entityId, state, mapEntity);
       // Fetch camera images separately, after the dashboard is ready.
       // A slow Dreame render must not hold up WebSocket state on cold start.
       vacuums.add(
@@ -597,6 +839,9 @@ class HomeAssistantClient {
           fanSpeed: vacuum.fanSpeed,
           fanSpeeds: vacuum.fanSpeeds,
           mapImage: _mapImages[vacuum.entityId],
+          mapPositionFresh: _freshMapPositions.contains(vacuum.entityId),
+          mapIdentity: _mapIdentities[vacuum.entityId],
+          mapLoading: _isMapLoading(vacuum.entityId),
           supportedFeatures: vacuum.supportedFeatures,
           manufacturer: vacuum.manufacturer,
           model: vacuum.model,
@@ -798,6 +1043,11 @@ class HomeAssistantClient {
       _setConnectionStatus(HomeAssistantConnectionStatus.connected);
       talker.info('Home Assistant WebSocket connected');
       _startHeartbeat(generation);
+      _scheduleCheckTimer?.cancel();
+      _scheduleCheckTimer = Timer.periodic(scheduleCheckInterval, (_) {
+        unawaited(_checkScheduleFailures());
+      });
+      unawaited(_checkScheduleFailures());
     } catch (error, stackTrace) {
       talker.handle(
         error,
@@ -817,6 +1067,98 @@ class HomeAssistantClient {
       _scheduleReconnect();
     } finally {
       _isConnecting = false;
+    }
+  }
+
+  // Service exceptions abort HA automations without firing a Dreame robot
+  // error event. Read traces in both foreground and notification-only clients.
+  Future<void> _checkScheduleFailures() async {
+    if (_checkingSchedules ||
+        _closed ||
+        _suspended ||
+        _channel == null ||
+        !_notificationUpdates.hasListener) {
+      return;
+    }
+    _checkingSchedules = true;
+    final generation = _connectionGeneration;
+    try {
+      final result = await _sendSocketCommand({
+        'type': 'trace/list',
+        'domain': 'automation',
+      });
+      if (result is! List || generation != _connectionGeneration) return;
+      for (final summary in result.whereType<Map<String, dynamic>>()) {
+        final id = summary['item_id']?.toString() ?? '';
+        final runId = summary['run_id']?.toString() ?? '';
+        final timestamp = summary['timestamp'];
+        final start = timestamp is Map
+            ? DateTime.tryParse(timestamp['start']?.toString() ?? '')
+            : null;
+        final runKey = '$id/$runId';
+        if (!id.startsWith(_scrubbyAutomationPrefix) ||
+            runId.isEmpty ||
+            summary['state'] != 'stopped' ||
+            start == null ||
+            start.isBefore(_scheduleMonitoringSince) ||
+            _reportedScheduleRuns.contains(runKey)) {
+          continue;
+        }
+        var error = summary['error']?.toString();
+        // wait_template with continue_on_timeout:false stops without an error.
+        if ((error == null || error.isEmpty) &&
+            summary['script_execution'] == 'aborted') {
+          final trace = await _sendSocketCommand({
+            'type': 'trace/get',
+            'domain': 'automation',
+            'item_id': id,
+            'run_id': runId,
+          });
+          if (trace is Map) {
+            final steps = trace['trace'];
+            final last = steps is Map ? steps[summary['last_step']] : null;
+            if (last is List && last.isNotEmpty) {
+              final step = last.last;
+              final result = step is Map ? step['result'] : null;
+              final wait = result is Map ? result['wait'] : null;
+              if (wait is Map && wait['completed'] == false) {
+                error = 'Timed out waiting for the robot to be ready.';
+              }
+            }
+          }
+        }
+        if (_closed || _suspended || generation != _connectionGeneration) {
+          return;
+        }
+        _reportedScheduleRuns.add(runKey);
+        if (error == null || error.isEmpty) continue;
+        final state = _states.values.where((state) {
+          final attributes = state['attributes'];
+          return attributes is Map && attributes['id'] == id;
+        }).firstOrNull;
+        final attributes = state?['attributes'];
+        final name = attributes is Map
+            ? attributes['friendly_name']?.toString() ?? id
+            : id;
+        _notificationUpdates.add(
+          DreameNotification(
+            category: DreameNotificationCategory.error,
+            entityId: state?['entity_id']?.toString() ?? 'automation.$id',
+            title: 'Scheduled cleaning failed',
+            body: '$name: $error',
+          ),
+        );
+      }
+    } catch (error, stackTrace) {
+      // Trace access requires an administrator token. A rejected diagnostic
+      // request must not break the connection or robot event notifications.
+      talker.handle(
+        error,
+        stackTrace,
+        'Could not check scheduled cleaning failures',
+      );
+    } finally {
+      _checkingSchedules = false;
     }
   }
 
@@ -840,6 +1182,7 @@ class HomeAssistantClient {
       final entityId = item['entity_id'] as String?;
       if (entityId == null ||
           (!entityId.startsWith('vacuum.') &&
+              !entityId.startsWith('automation.') &&
               !_isCleaningMetricEntityId(entityId))) {
         continue;
       }
@@ -882,6 +1225,9 @@ class HomeAssistantClient {
         _isBatteryState(oldState) ||
         _isBatteryState(newState)) {
       _emitVacuumUpdate();
+      if (entityId.startsWith('vacuum.') && !_mapImages.containsKey(entityId)) {
+        _scheduleMapRefresh(entityId);
+      }
     }
     if (entityId.startsWith('vacuum.') &&
         oldState?['state'] != 'cleaning' &&
@@ -902,6 +1248,7 @@ class HomeAssistantClient {
     }
     if (entityId.startsWith('camera.') || entityId.startsWith('image.')) {
       _scheduleAffectedMapRefreshes(entityId);
+      _emitVacuumUpdate();
     }
   }
 
@@ -988,6 +1335,68 @@ class HomeAssistantClient {
             entityId.contains('battery'));
   }
 
+  // A live camera can represent several saved floors.
+  void _syncMapIdentity(
+    String vacuumId,
+    Map<String, dynamic> vacuum,
+    Map<String, dynamic>? camera,
+  ) {
+    if (camera == null) {
+      _freshMapPositions.remove(vacuumId);
+      _mapEntityIds.remove(vacuumId);
+      // A temporarily missing camera must not clear the last confirmed frame.
+      // Keep its identity so a different floor still selects its own cache.
+      return;
+    }
+    final cameraId = camera['entity_id'] as String;
+    _mapEntityIds[vacuumId] = cameraId;
+    // Dreame drops map attributes while its camera is unavailable. This is
+    // not a floor change, and its HTTP preview must not replace the cache.
+    if (camera['state'] == 'unavailable') {
+      _freshMapPositions.remove(vacuumId);
+      return;
+    }
+    Object? floorAttribute(Map<String, dynamic> source, String key) {
+      final fields = source['attributes'] as Map?;
+      if (source == camera && key == 'map_id') {
+        return fields?['saved_map_id'] ?? fields?['map_id'];
+      }
+      return fields?[key];
+    }
+
+    final identity = jsonEncode([
+      cameraId,
+      for (final source in [vacuum, camera])
+        for (final key in [
+          'map_id',
+          'map_name',
+          'selected_map',
+          'floor',
+          'floor_id',
+        ])
+          floorAttribute(source, key)?.toString(),
+    ]);
+    if (_mapIdentities[vacuumId] != identity) {
+      _freshMapPositions.remove(vacuumId);
+      _movingMapFrames.remove(vacuumId);
+      _mapIdentityEpochs[vacuumId] = (_mapIdentityEpochs[vacuumId] ?? 0) + 1;
+      final frame = _mapFrames[vacuumId]?[identity];
+      if (frame == null) {
+        _mapImages.remove(vacuumId);
+      } else {
+        _mapImages[vacuumId] = frame;
+      }
+      _mapFetchesAttempted.remove(vacuumId);
+    }
+    _mapIdentities[vacuumId] = identity;
+  }
+
+  bool _isMapLoading(String vacuumId) =>
+      _mapRefreshTimers.containsKey(vacuumId) ||
+      _mapFetchesInFlight.contains(vacuumId) ||
+      (_mapEntityIds.containsKey(vacuumId) &&
+          !_mapFetchesAttempted.contains(vacuumId));
+
   void _emitVacuumUpdate() {
     if (_closed) return;
     final states = _states.values.toList(growable: false);
@@ -997,6 +1406,11 @@ class HomeAssistantClient {
         )
         .map((state) {
           final parsed = VacuumEntity.fromJson(state);
+          _syncMapIdentity(
+            parsed.entityId,
+            state,
+            _findMapEntity(state, states),
+          );
           return VacuumEntity(
             entityId: parsed.entityId,
             name: parsed.name,
@@ -1005,6 +1419,11 @@ class HomeAssistantClient {
             fanSpeed: parsed.fanSpeed,
             fanSpeeds: parsed.fanSpeeds,
             mapImage: _mapImages[parsed.entityId],
+            mapPositionFresh: _freshMapPositions.contains(parsed.entityId),
+            mapIdentity: _mapIdentities[parsed.entityId],
+            manufacturer: parsed.manufacturer,
+            model: parsed.model,
+            mapLoading: _isMapLoading(parsed.entityId),
             supportedFeatures: parsed.supportedFeatures,
           );
         })
@@ -1067,7 +1486,10 @@ class HomeAssistantClient {
         _mapFetchesInFlight.contains(vacuumId)) {
       return;
     }
-    _mapRefreshTimers[vacuumId] = Timer(const Duration(milliseconds: 100), () {
+    final delay = _mapImages.containsKey(vacuumId)
+        ? const Duration(milliseconds: 100)
+        : Duration.zero;
+    _mapRefreshTimers[vacuumId] = Timer(delay, () {
       _mapRefreshTimers.remove(vacuumId);
       unawaited(_refreshMap(vacuumId, _mapRefreshVersions[vacuumId]!));
     });
@@ -1075,32 +1497,91 @@ class HomeAssistantClient {
 
   Future<void> _refreshMap(String vacuumId, int version) async {
     if (_closed || _suspended || !_mapFetchesInFlight.add(vacuumId)) return;
+    _emitVacuumUpdate();
     try {
       final states = _states.values.toList(growable: false);
       final vacuumState = _states[vacuumId];
       if (vacuumState == null) return;
       final mapEntity = _findMapEntity(vacuumState, states);
-      if (mapEntity == null) {
-        _mapEntityIds.remove(vacuumId);
-        if (_mapImages.remove(vacuumId) != null) _emitVacuumUpdate();
-        return;
-      }
+      if (mapEntity == null) return;
+      _syncMapIdentity(vacuumId, vacuumState, mapEntity);
+      final identity = _mapIdentities[vacuumId];
+      final identityEpoch = _mapIdentityEpochs[vacuumId];
       final mapEntityId = mapEntity['entity_id'] as String;
-      _mapEntityIds[vacuumId] = mapEntityId;
-      final image = await _fetchMap(mapEntity, avoidCache: true);
+      final attributes = mapEntity['attributes'] as Map?;
+      final isDreameMap =
+          attributes?.containsKey('calibration_points') == true &&
+          attributes?.containsKey('frame_id') == true;
+      final elapsed = Stopwatch()..start();
+      final current = _mapImages[vacuumId];
+      final currentData = DreameMapData.fromBytes(current);
+      final available = mapEntity['state'] != 'unavailable';
+      final canFetchData = isDreameMap || currentData != null;
+      Uint8List? image;
+      var positionFresh = false;
+      if (canFetchData && available) {
+        image = await _fetchMapData(
+          mapEntityId,
+          floorId: attributes?['saved_map_id'],
+        );
+        if (_states[mapEntityId]?['state'] == 'unavailable') image = null;
+        final data = DreameMapData.fromBytes(image);
+        positionFresh =
+            data?.position('robot_position') != null &&
+            data?.json['saved_map'] != true;
+      }
+      if (image == null && currentData == null && canFetchData) {
+        final saved = _findSelectedSavedMap(vacuumState, mapEntity, states);
+        if (saved != null) {
+          image = await _fetchMapData(
+            saved['entity_id'] as String,
+            floorId: (saved['attributes'] as Map?)?['map_id'],
+          );
+        }
+      }
+      if (image == null && currentData == null && available) {
+        image = await _fetchMap(mapEntity, requireSharpMap: isDreameMap);
+        if (_states[mapEntityId]?['state'] == 'unavailable') image = null;
+        if (image == null &&
+            isDreameMap &&
+            (current == null ||
+                !await _isUsableMap(current, requireSharpMap: true))) {
+          final saved = _findSelectedSavedMap(vacuumState, mapEntity, states);
+          if (saved != null) {
+            image = await _fetchMap(saved, requireSharpMap: true);
+          }
+        }
+      }
       if (_closed ||
           _suspended ||
           _mapEntityIds[vacuumId] != mapEntityId ||
-          (_mapAppliedVersions[vacuumId] ?? 0) > version ||
-          image == null) {
+          _mapIdentities[vacuumId] != identity ||
+          _mapIdentityEpochs[vacuumId] != identityEpoch ||
+          identity == null ||
+          (_mapAppliedVersions[vacuumId] ?? 0) > version) {
         return;
       }
+      if (positionFresh &&
+          _mapPositionIsCurrent(vacuumId, DreameMapData.fromBytes(image)!)) {
+        _freshMapPositions.add(vacuumId);
+      } else {
+        _freshMapPositions.remove(vacuumId);
+      }
+      if (image == null) return;
       _mapAppliedVersions[vacuumId] = version;
       if (listEquals(_mapImages[vacuumId], image)) return;
       _mapImages[vacuumId] = image;
+      _mapFrames.putIfAbsent(vacuumId, () => {})[identity] = image;
+      talker.info(
+        'Loaded ${DreameMapData.fromBytes(image) == null ? 'camera image' : 'Dreame map data'} '
+        'in ${elapsed.elapsedMilliseconds} ms '
+        '(${image.length} bytes)',
+      );
       _emitVacuumUpdate();
     } finally {
       _mapFetchesInFlight.remove(vacuumId);
+      _mapFetchesAttempted.add(vacuumId);
+      if (!_closed && !_suspended) _emitVacuumUpdate();
       // If updates arrived during the download, fetch the newest frame next.
       if (!_closed &&
           !_suspended &&
@@ -1110,10 +1591,27 @@ class HomeAssistantClient {
     }
   }
 
+  bool _mapPositionIsCurrent(String vacuumId, DreameMapData data) {
+    final state = _states[vacuumId]?['state'];
+    final frame = data.json['frame_id'];
+    if ((state != 'cleaning' && state != 'returning') || frame == null) {
+      _movingMapFrames.remove(vacuumId);
+      return true;
+    }
+    final previous = _movingMapFrames[vacuumId];
+    final now = _mapClock.elapsed;
+    if (previous == null || previous.$1 != frame) {
+      _movingMapFrames[vacuumId] = (frame, now);
+      return true;
+    }
+    return now - previous.$2 < const Duration(seconds: 30);
+  }
+
   void _handleDisconnect(int generation) {
     if (_closed || _suspended || generation != _connectionGeneration) return;
     _connectionGeneration++;
     _stopHeartbeat();
+    _scheduleCheckTimer?.cancel();
     final subscription = _socketSubscription;
     final channel = _channel;
     _socketSubscription = null;
@@ -1194,6 +1692,7 @@ class HomeAssistantClient {
     _reconnectTimer?.cancel();
     _mapCatchupTimer?.cancel();
     _stopHeartbeat();
+    _scheduleCheckTimer?.cancel();
     for (final timer in _mapRefreshTimers.values) {
       timer.cancel();
     }
@@ -1219,6 +1718,7 @@ class HomeAssistantClient {
     _mapRefreshTimers.clear();
     _reconnectTimer?.cancel();
     _stopHeartbeat();
+    _scheduleCheckTimer?.cancel();
     _connectionGeneration++;
     final subscription = _socketSubscription;
     final channel = _channel;
@@ -1520,7 +2020,15 @@ class HomeAssistantClient {
       return (aSaved ? 1 : 0).compareTo(bSaved ? 1 : 0);
     });
     if (candidates.isEmpty) return null;
-    if (candidates.length == 1 ||
+    if ((candidates.length == 1 &&
+            states
+                    .where(
+                      (s) => (s['entity_id'] as String? ?? '').startsWith(
+                        'vacuum.',
+                      ),
+                    )
+                    .length ==
+                1) ||
         _entityMatchScore(candidates.first, vacuum) > 0) {
       return candidates.first;
     }
@@ -1557,28 +2065,122 @@ class HomeAssistantClient {
     );
   }
 
-  Future<Uint8List?> _fetchMap(
-    Map<String, dynamic> entity, {
-    bool avoidCache = false,
+  Map<String, dynamic>? _findSelectedSavedMap(
+    Map<String, dynamic> vacuum,
+    Map<String, dynamic> liveMap,
+    List<Map<String, dynamic>> states,
+  ) {
+    final savedMapId = (liveMap['attributes'] as Map?)?['saved_map_id'];
+    return states.where((state) {
+      final id = state['entity_id'] as String;
+      final attributes = state['attributes'] as Map?;
+      return id != liveMap['entity_id'] &&
+          id.startsWith('camera.') &&
+          RegExp(r'_map_\d+$').hasMatch(id) &&
+          state['state'] != 'unavailable' &&
+          _entityMatchScore(state, vacuum) > 0 &&
+          attributes?['selected'] == true &&
+          (savedMapId == null || attributes?['map_id'] == savedMapId);
+    }).singleOrNull;
+  }
+
+  // Dreame's disconnected preview applies Gaussian blur to the entire image.
+  // A rendered map still has hard edges in its walls, text and icons.
+  Future<bool> _hasSharpMapEdges(ui.Image image) async {
+    final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+    if (data == null) return false;
+    final pixels = data.buffer.asUint8List(
+      data.offsetInBytes,
+      data.lengthInBytes,
+    );
+    final stride = image.width * 4;
+    for (var y = 0; y < image.height - 1; y += 2) {
+      for (var x = 0; x < stride - 4; x += 8) {
+        final offset = y * stride + x;
+        for (var channel = 0; channel < 4; channel++) {
+          final index = offset + channel;
+          if ((pixels[index] - pixels[index + 4]).abs() >= 32 ||
+              (pixels[index] - pixels[index + stride]).abs() >= 32) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  Future<bool> _isUsableMap(
+    Uint8List bytes, {
+    required bool requireSharpMap,
   }) async {
-    final entityId = entity['entity_id'] as String;
-    final domain = entityId.split('.').first;
-    final endpoint = domain == 'camera' ? 'camera_proxy' : 'image_proxy';
+    final codec = await ui.instantiateImageCodec(bytes);
     try {
-      var uri = Uri.parse('$baseUrl/api/$endpoint/$entityId');
-      if (avoidCache) {
-        uri = uri.replace(
+      final frame = await codec.getNextFrame();
+      try {
+        return !requireSharpMap || await _hasSharpMapEdges(frame.image);
+      } finally {
+        frame.image.dispose();
+      }
+    } finally {
+      codec.dispose();
+    }
+  }
+
+  Future<Uint8List?> _fetchMapData(String entityId, {Object? floorId}) async {
+    final uri = Uri.parse('$baseUrl/api/camera_map_data_proxy/$entityId')
+        .replace(
           queryParameters: {
             '_': DateTime.now().millisecondsSinceEpoch.toString(),
           },
         );
+    try {
+      final response = await _httpClient
+          .get(uri, headers: _headers)
+          .timeout(const Duration(seconds: 4));
+      if (response.statusCode != 200) return null;
+      final data = DreameMapData.fromBytes(response.bodyBytes);
+      if (data == null ||
+          (floorId != null && data.floorId != floorId.toString())) {
+        return null;
       }
+      return response.bodyBytes;
+    } catch (error, stackTrace) {
+      talker.handle(error, stackTrace, 'Could not load Dreame map data');
+      return null;
+    }
+  }
+
+  Future<Uint8List?> _fetchMap(
+    Map<String, dynamic> entity, {
+    required bool requireSharpMap,
+  }) async {
+    final entityId = entity['entity_id'] as String;
+    final domain = entityId.split('.').first;
+    final endpoint = domain == 'camera' ? 'camera_proxy' : 'image_proxy';
+    final elapsed = Stopwatch()..start();
+    try {
+      final uri = Uri.parse('$baseUrl/api/$endpoint/$entityId').replace(
+        queryParameters: {
+          '_': DateTime.now().millisecondsSinceEpoch.toString(),
+        },
+      );
       final response = await _httpClient
           .get(uri, headers: _headers)
           .timeout(const Duration(seconds: 12));
       if (response.statusCode == 200 && response.bodyBytes.isNotEmpty) {
-        return response.bodyBytes;
+        if (await _isUsableMap(
+          response.bodyBytes,
+          requireSharpMap: requireSharpMap,
+        )) {
+          return response.bodyBytes;
+        }
+        talker.info('Home Assistant returned a blurred map preview');
+        return null;
       }
+      talker.warning(
+        'Home Assistant map request returned HTTP ${response.statusCode} '
+        'after ${elapsed.elapsedMilliseconds} ms',
+      );
     } catch (error, stackTrace) {
       talker.handle(error, stackTrace, 'Could not load vacuum map image');
       // A missing or temporarily unavailable map should not prevent login.
@@ -1592,6 +2194,109 @@ class HomeAssistantClient {
     Map<String, Object?> data = const {},
   }) async {
     await callService('vacuum', service, entityId: entityId, data: data);
+  }
+
+  Future<DreameMapData> _readEditableMap(
+    String entityId,
+    String? floorId, {
+    bool preferSaved = false,
+  }) async {
+    final vacuum = _states[entityId];
+    if (vacuum == null || !const ['docked', 'idle'].contains(vacuum['state'])) {
+      throw const FormatException('Stop the vacuum before editing the map.');
+    }
+    final states = _states.values.toList(growable: false);
+    final live = _findMapEntity(vacuum, states);
+    if (live == null) throw const FormatException('No current Dreame map.');
+    final selected = (live['attributes'] as Map?)?['saved_map_id']?.toString();
+    if (selected == null || selected != floorId) {
+      throw const FormatException(
+        'The selected map changed. Reopen the editor.',
+      );
+    }
+    final saved = _findSelectedSavedMap(vacuum, live, states);
+    final cameras = [
+      if (preferSaved && saved != null) saved,
+      live,
+      if (!preferSaved && saved != null) saved,
+    ];
+    for (final camera in cameras) {
+      if (camera['state'] == 'unavailable') continue;
+      final data = DreameMapData.fromBytes(
+        await _fetchMapData(camera['entity_id'] as String, floorId: floorId),
+      );
+      if (data != null && data.floorId == floorId) return data;
+    }
+    throw const FormatException('Could not refresh the saved map.');
+  }
+
+  Future<DreameMapData> prepareDreameMapEdit(String entityId, String? floorId) {
+    if (_closed ||
+        _suspended ||
+        connectionStatus != HomeAssistantConnectionStatus.connected) {
+      throw const FormatException('Connect to Home Assistant to edit the map.');
+    }
+    return _readEditableMap(entityId, floorId);
+  }
+
+  Future<DreameMapData> editDreameMap(
+    String entityId,
+    DreameMapData before,
+    MapEdit edit,
+  ) async {
+    if (_closed ||
+        _suspended ||
+        connectionStatus != HomeAssistantConnectionStatus.connected) {
+      throw const FormatException('Connect to Home Assistant to edit the map.');
+    }
+    // Re-read device geometry before submitting. Never edit a stale preview.
+    final current = await _readEditableMap(entityId, before.floorId);
+    if (!before.sameRoomGeometry(current)) {
+      throw const FormatException('The map changed. Reopen the editor.');
+    }
+    final state = _states[entityId];
+    final camera = state == null
+        ? null
+        : _findMapEntity(state, _states.values.toList());
+    if (_closed ||
+        _suspended ||
+        !const ['docked', 'idle'].contains(state?['state']) ||
+        (camera?['attributes'] as Map?)?['saved_map_id']?.toString() !=
+            before.floorId) {
+      throw const FormatException(
+        'The vacuum or selected map changed. Reopen the editor.',
+      );
+    }
+    final payload = edit.payload(current);
+    await callService(
+      'dreame_vacuum',
+      edit.service,
+      entityId: entityId,
+      data: payload,
+    );
+    // HA accepting a command does not prove the vacuum applied it. Read the
+    // selected saved map again; never optimistically alter the local raster.
+    refreshMaps();
+    for (var i = 0; i < 12; i++) {
+      await Future<void>.delayed(const Duration(seconds: 2));
+      try {
+        final updated = await _readEditableMap(
+          entityId,
+          before.floorId,
+          preferSaved: true,
+        );
+        if (edit.confirmed(current, updated)) {
+          refreshMaps();
+          return updated;
+        }
+      } catch (_) {
+        // The map can be unavailable briefly during device-side updates.
+      }
+    }
+    refreshMaps();
+    throw const FormatException(
+      'Dreame has not confirmed the edit. Refresh the map before retrying.',
+    );
   }
 
   Future<void> cleanVacuumSegments(

@@ -1,7 +1,12 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show setEquals;
 
 import '../core/app_state.dart';
 import '../core/home_assistant.dart';
+import '../core/map_edit.dart';
+import '../core/room_label_geometry.dart';
 import '../theme.dart';
 import '../widgets/shared.dart';
 import 'history_page.dart';
@@ -584,6 +589,25 @@ class _HomeMapCardState extends State<_HomeMapCard> {
     _transformation.value = Matrix4.diagonal3Values(target, target, 1);
   }
 
+  bool _preparingEdit = false;
+
+  Future<void> _openMapEditor(DreameMapData map, String entityId) async {
+    if (_preparingEdit) return;
+    _preparingEdit = true;
+    try {
+      // The dashboard already has a decoded map. Open it immediately;
+      // editDreameMap independently validates fresh geometry before any write.
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) =>
+              _MapEditor(state: widget.state, map: map, entityId: entityId),
+        ),
+      );
+    } finally {
+      _preparingEdit = false;
+    }
+  }
+
   void _openFullScreen() {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
@@ -592,27 +616,35 @@ class _HomeMapCardState extends State<_HomeMapCard> {
     );
   }
 
-  bool get _canAddLabel => widget.state.vacuumSegments.any(
-    (segment) => !widget.state.mapRoomLabels.any(
-      (label) => label.segmentId == segment.id,
-    ),
-  );
-
-  Future<void> _addLabel() async {
-    if (!_canAddLabel) return;
-    final result = await showDialog<_RoomLabelResult>(
+  Future<void> _editLabel(String roomId, String name) async {
+    final vacuumId = widget.state.vacuum.entityId;
+    final mapIdentity = widget.state.vacuum.mapIdentity;
+    final result = await showDialog<String>(
       context: context,
-      builder: (context) => _RoomLabelDialog(
-        segments: widget.state.vacuumSegments,
-        unavailableSegmentIds: widget.state.mapRoomLabels
-            .map((label) => label.segmentId)
-            .nonNulls
-            .toSet(),
-      ),
+      builder: (context) => _RoomLabelDialog(name: name),
     );
     if (result == null || !mounted) return;
     try {
-      await widget.state.addMapRoomLabel(result.name, result.segmentId!);
+      final vacuum = widget.state.vacuum;
+      if (vacuum.entityId != vacuumId ||
+          vacuum.mapIdentity != mapIdentity ||
+          vacuum.dreameMap?.roomCenters.containsKey(roomId) != true) {
+        throw const FormatException('The room changed. Tap it again.');
+      }
+      final segmentId = vacuum.dreameMap!.segmentIdForRoom(
+        roomId,
+        widget.state.vacuumSegments,
+      );
+      final data = vacuum.dreameMap!;
+      if (data.floorId != null && !widget.state.isDemo) {
+        await widget.state.editDreameMap(
+          vacuumId,
+          data,
+          MapEdit.rename(roomId, result),
+        );
+      } else {
+        await widget.state.addMapRoomLabel(result, segmentId);
+      }
     } catch (error) {
       if (!mounted) return;
       final message = error.toString().replaceFirst(
@@ -625,47 +657,133 @@ class _HomeMapCardState extends State<_HomeMapCard> {
     }
   }
 
-  Future<void> _renameLabel(MapRoomLabel label) async {
-    final result = await showDialog<_RoomLabelResult>(
-      context: context,
-      builder: (context) => _RoomLabelDialog(
-        initialName: label.name,
-        initialSegmentId: label.segmentId,
-        segments: widget.state.vacuumSegments,
-        unavailableSegmentIds: widget.state.mapRoomLabels
-            .where((item) => item.id != label.id)
-            .map((item) => item.segmentId)
-            .nonNulls
-            .toSet(),
-      ),
-    );
-    if (result == null || !mounted) return;
-    await widget.state.addMapRoomLabel(result.name, result.segmentId!);
-  }
-
-  String _segmentName(MapRoomLabel label) {
-    final index = widget.state.vacuumSegments.indexWhere(
-      (segment) => segment.id == label.segmentId,
-    );
-    return index < 0 ? 'Mapped room' : 'Room ${index + 1}';
-  }
-
   @override
   Widget build(BuildContext context) {
     final map = widget.state.vacuum.mapImage;
+    final vacuum = widget.state.vacuum;
+    final loading = vacuum.mapLoading;
+    final data = vacuum.dreameMap;
+    final positionFresh =
+        vacuum.mapPositionFresh &&
+        widget.state.connectionStatus ==
+            HomeAssistantConnectionStatus.connected;
+    final segments = {
+      for (final segment in widget.state.vacuumSegments)
+        segment.id: segment.name,
+    };
+    final overrides = {
+      for (final label in widget.state.mapRoomLabels)
+        label.segmentId: label.name,
+    };
+    String labelFor(String roomId) {
+      final segmentId = data!.segmentIdForRoom(
+        roomId,
+        widget.state.vacuumSegments,
+      );
+      return widget.state.pendingRoomName(vacuum.entityId, segmentId) ??
+          overrides[segmentId] ??
+          segments[segmentId] ??
+          data.roomName(roomId) ??
+          'Room $roomId';
+    }
+
+    final labels = {
+      if (data != null)
+        for (final id in data.roomCenters.keys) id: labelFor(id),
+    };
+    final Widget? mapView;
+    if (data != null) {
+      final painter = _DreameMapPainter(data, positionFresh);
+      mapView = Stack(
+        fit: StackFit.expand,
+        children: [
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final size = constraints.biggest;
+              final matrix = painter.transform(size);
+              return GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTapUp: widget.fullScreen
+                    ? (event) {
+                        final point = MatrixUtils.transformPoint(
+                          Matrix4.inverted(matrix),
+                          event.localPosition,
+                        );
+                        final id = data.roomAt(point);
+                        if (id != null) _editLabel(id, labels[id]!);
+                      }
+                    : null,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    RepaintBoundary(
+                      child: CustomPaint(
+                        painter: painter,
+                        size: size,
+                        isComplex: true,
+                      ),
+                    ),
+                    for (final room in data.roomCenters.entries)
+                      _roomLabel(
+                        room.key,
+                        labels[room.key]!,
+                        data,
+                        matrix,
+                        room.value,
+                        size,
+                      ),
+                  ],
+                ),
+              );
+            },
+          ),
+          if (!positionFresh)
+            const Positioned(
+              bottom: 8,
+              left: 8,
+              child: Text(
+                'Live position unavailable',
+                style: TextStyle(color: Colors.white70, fontSize: 11),
+              ),
+            ),
+        ],
+      );
+    } else if (map != null) {
+      mapView = Image.memory(
+        map,
+        fit: BoxFit.contain,
+        filterQuality: FilterQuality.high,
+        key: ValueKey((vacuum.entityId, vacuum.mapIdentity)),
+        gaplessPlayback: true,
+      );
+    } else {
+      mapView = null;
+    }
     final card = SurfaceCard(
       padding: EdgeInsets.zero,
       child: ClipRRect(
         borderRadius: BorderRadius.circular(24),
-        child: switch (map == null) {
+        child: switch (mapView == null) {
           true => Container(
             color: const Color(0xFFE2EADF),
             alignment: Alignment.center,
             padding: const EdgeInsets.all(28),
-            child: const Text(
-              'Map currently unavailable',
-              textAlign: TextAlign.center,
-              style: TextStyle(color: fern, fontWeight: FontWeight.w700),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (loading) ...[
+                  const CircularProgressIndicator(color: fern),
+                  const SizedBox(height: 16),
+                ],
+                Text(
+                  loading ? 'Loading map…' : 'Map currently unavailable',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    color: fern,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
             ),
           ),
           false => ColoredBox(
@@ -678,30 +796,12 @@ class _HomeMapCardState extends State<_HomeMapCard> {
                           transformationController: _transformation,
                           minScale: 1,
                           maxScale: 5,
-                          child: Image.memory(
-                            map!,
-                            fit: BoxFit.contain,
-                            filterQuality: FilterQuality.high,
-                            gaplessPlayback: true,
-                          ),
+                          child: mapView!,
                         ),
                       ),
-                      if (_canAddLabel)
-                        Positioned(
-                          right: 12,
-                          top: 12,
-                          child: FloatingActionButton.small(
-                            heroTag: 'home-map-label',
-                            tooltip: 'Name a room',
-                            backgroundColor: Colors.white,
-                            foregroundColor: ink,
-                            onPressed: _addLabel,
-                            child: const Icon(Icons.label_outline_rounded),
-                          ),
-                        ),
                       Positioned(
                         right: 12,
-                        top: 68,
+                        top: 12,
                         child: Column(
                           children: [
                             FloatingActionButton.small(
@@ -726,83 +826,269 @@ class _HomeMapCardState extends State<_HomeMapCard> {
                       ),
                     ],
                   )
-                : Image.memory(
-                    map!,
-                    fit: BoxFit.contain,
-                    filterQuality: FilterQuality.high,
-                    gaplessPlayback: true,
-                  ),
+                : mapView!,
           ),
         },
       ),
     );
-    final roomKey = switch (widget.state.mapRoomLabels.isEmpty) {
-      true => const SizedBox.shrink(),
-      false => Container(
-        width: double.infinity,
-        padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
-        color: Colors.white.withValues(alpha: .82),
-        child: Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            for (final label in widget.state.mapRoomLabels)
-              GestureDetector(
-                onTap: widget.fullScreen ? () => _renameLabel(label) : null,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 6,
-                  ),
-                  decoration: BoxDecoration(
-                    color: cream,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: ink.withValues(alpha: .1)),
-                  ),
-                  child: Text.rich(
-                    TextSpan(
-                      children: [
-                        TextSpan(
-                          text: '${_segmentName(label)}  ',
-                          style: const TextStyle(fontWeight: FontWeight.w900),
-                        ),
-                        TextSpan(text: label.name),
-                        if (widget.fullScreen) const TextSpan(text: '  ✎'),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-          ],
-        ),
-      ),
-    };
-    if (widget.fullScreen) {
-      return SafeArea(
-        top: false,
-        child: Column(
-          children: [
-            Expanded(child: card),
-            roomKey,
-          ],
-        ),
-      );
-    }
+    if (widget.fullScreen) return SafeArea(top: false, child: card);
+    final editable = data != null && data.floorId != null;
+    VoidCallback? open = widget.state.isBusy
+        ? null
+        : editable
+        ? () => _openMapEditor(data, vacuum.entityId)
+        : (mapView == null ? null : _openFullScreen);
     return Semantics(
-      button: true,
-      label: 'Open map full screen',
+      button: open != null,
+      label: editable ? 'Edit map' : 'Open map full screen',
+      onTap: open,
       child: GestureDetector(
+        key: const ValueKey('home-map-preview'),
         behavior: HitTestBehavior.opaque,
-        onTap: _openFullScreen,
-        child: Column(
-          children: [
-            Expanded(child: card),
-            roomKey,
-          ],
+        excludeFromSemantics: true,
+        onTap: open,
+        child: card,
+      ),
+    );
+  }
+
+  Widget _roomLabel(
+    String id,
+    String name,
+    DreameMapData data,
+    Matrix4 matrix,
+    Offset reportedCenter,
+    Size size,
+  ) {
+    final geometry = RoomLabelGeometry(data);
+    // The matrix leaves Z unscaled; measure the actual XY scale instead.
+    final xyScale =
+        (MatrixUtils.transformPoint(matrix, const Offset(1, 0)) -
+                MatrixUtils.transformPoint(matrix, Offset.zero))
+            .distance;
+    final sideways = data.rotation % 180 != 0;
+    final textScaler = MediaQuery.textScalerOf(context);
+    final direction = Directionality.of(context);
+    final maxWidth = size.width * .30;
+    TextStyle style(double fontSize) =>
+        DefaultTextStyle.of(context).style.merge(
+          TextStyle(
+            color: ink,
+            fontSize: fontSize,
+            fontWeight: FontWeight.w700,
+            height: 1.2,
+          ),
+        );
+    const horizontalPadding = 5.0;
+    Size measure(double fontSize) {
+      final painter = TextPainter(
+        text: TextSpan(text: name, style: style(fontSize)),
+        textDirection: direction,
+        textScaler: textScaler,
+        maxLines: 1,
+        ellipsis: '…',
+      )..layout(maxWidth: math.max(1, maxWidth - horizontalPadding * 2));
+      final result = Size(
+        painter.width.ceilToDouble() + horizontalPadding * 2,
+        painter.height.ceilToDouble() + 4,
+      );
+      painter.dispose();
+      return result;
+    }
+
+    Rect? interior(Size label) {
+      if (xyScale <= 0) return null;
+      final footprint = Size(
+        (label.width + 2) / xyScale,
+        (label.height + 2) / xyScale,
+      );
+      return geometry.bestRect(id, sideways ? footprint.flipped : footprint);
+    }
+
+    const fontSize = 11.0;
+    final labelSize = measure(fontSize);
+    final room = interior(labelSize);
+    final area = room == null ? null : MatrixUtils.transformRect(matrix, room);
+    // For small rooms, keep the whole label legible and let the chip extend
+    // outside the room rather than shrinking or clipping it.
+    final center =
+        area?.center ?? MatrixUtils.transformPoint(matrix, reportedCenter);
+    final width = math.min(labelSize.width, size.width);
+    final height = math.min(labelSize.height, size.height);
+    return Positioned(
+      left: (center.dx - width / 2).clamp(0.0, size.width - width),
+      top: (center.dy - height / 2).clamp(0.0, size.height - height),
+      width: width,
+      height: height,
+      child: Semantics(
+        button: true,
+        label: 'Rename $name',
+        onTap: widget.state.isBusy ? null : () => _editLabel(id, name),
+        child: ExcludeSemantics(
+          child: GestureDetector(
+            onTap: widget.state.isBusy ? null : () => _editLabel(id, name),
+            child: Container(
+              alignment: Alignment.center,
+              padding: EdgeInsets.symmetric(
+                horizontal: horizontalPadding,
+                vertical: 2,
+              ),
+              decoration: BoxDecoration(
+                color: Colors.white.withValues(alpha: .92),
+                borderRadius: BorderRadius.circular(5),
+              ),
+              child: Text(
+                name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: style(fontSize),
+              ),
+            ),
+          ),
         ),
       ),
     );
   }
+}
+
+class _DreameMapPainter extends CustomPainter {
+  const _DreameMapPainter(this.map, this.positionFresh);
+
+  final DreameMapData map;
+  final bool positionFresh;
+
+  Matrix4 transform(Size size) {
+    final bounds = map.bounds;
+    final sideways = map.rotation % 180 != 0;
+    final scale =
+        math.min(
+          size.width / (sideways ? bounds.height : bounds.width),
+          size.height / (sideways ? bounds.width : bounds.height),
+        ) *
+        .94;
+    return Matrix4.identity()
+      ..translateByDouble(size.width / 2, size.height / 2, 0, 1)
+      ..rotateZ(-map.rotation * math.pi / 180)
+      ..scaleByDouble(scale, -scale, 1, 1)
+      ..translateByDouble(-bounds.center.dx, -bounds.center.dy, 0, 1);
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final matrix = transform(size);
+    final paint = Paint();
+    canvas.save();
+    canvas.transform(matrix.storage);
+    const palette = [
+      Color(0xffa5c5ec),
+      Color(0xffa9d3bc),
+      Color(0xffeacb8c),
+      Color(0xffc5b7e4),
+      Color(0xffe6b4ac),
+      Color(0xff88cfd0),
+    ];
+    for (final entry in map.layers.entries) {
+      final type = entry.key;
+      paint.color = switch (type) {
+        255 || 251 => const Color(0xff344557),
+        252 => const Color(0xff718294),
+        >= 200 => const Color(0xffc4d5df),
+        _ => palette[(type % 100) % palette.length],
+      };
+      final runs = entry.value;
+      final layer = Path();
+      for (var i = 0; i < runs.length; i += 3) {
+        layer.addRect(
+          Rect.fromLTWH(
+            runs[i].toDouble(),
+            runs[i + 1].toDouble(),
+            runs[i + 2].toDouble(),
+            1,
+          ),
+        );
+      }
+      paint.isAntiAlias = false;
+      canvas.drawPath(layer, paint);
+    }
+    canvas.restore();
+
+    Offset? project(List values, [int index = 0]) {
+      final point = map.point(values, index);
+      return point == null ? null : MatrixUtils.transformPoint(matrix, point);
+    }
+
+    Path polyline(List values, int start, int end) {
+      final path = Path();
+      var moved = false;
+      for (var i = start; i + 1 < end; i += 2) {
+        final point = project(values, i);
+        if (point == null) continue;
+        if (moved) {
+          path.lineTo(point.dx, point.dy);
+        } else {
+          path.moveTo(point.dx, point.dy);
+          moved = true;
+        }
+      }
+      return path;
+    }
+
+    paint.isAntiAlias = true;
+    for (final (key, color) in [
+      ('no_go', const Color(0xffd95d54)),
+      ('no_mop', const Color(0xff527eb8)),
+    ]) {
+      for (final zone in map.rows(key).where((zone) => zone.length >= 8)) {
+        final outline = polyline(zone, 0, 8)..close();
+        paint
+          ..style = PaintingStyle.fill
+          ..color = color.withValues(alpha: .25);
+        canvas.drawPath(outline, paint);
+        paint
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1
+          ..color = color;
+        canvas.drawPath(outline, paint);
+      }
+    }
+    paint
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2
+      ..strokeCap = StrokeCap.round;
+    paint.color = const Color(0xffa24239);
+    for (final wall
+        in map.rows('virtual_walls').where((wall) => wall.length >= 4)) {
+      canvas.drawPath(polyline(wall, 0, 4), paint);
+    }
+
+    if (positionFresh) {
+      paint.color = const Color(0xff376c88);
+      for (final trail in map.rows('path')) {
+        canvas.drawPath(polyline(trail, 1, trail.length), paint);
+      }
+    }
+
+    void drawPosition(String key, Color color, double radius) {
+      final point = map.position(key);
+      if (point == null) return;
+      final center = MatrixUtils.transformPoint(matrix, point);
+      paint
+        ..style = PaintingStyle.fill
+        ..color = Colors.white;
+      canvas.drawCircle(center, radius + 1.5, paint);
+      paint.color = color;
+      canvas.drawCircle(center, radius, paint);
+    }
+
+    drawPosition('charger_position', const Color(0xff254a61), 3.5);
+    if (positionFresh) {
+      drawPosition('robot_position', const Color(0xff147765), 4.5);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_DreameMapPainter oldDelegate) =>
+      oldDelegate.map != map || oldDelegate.positionFresh != positionFresh;
 }
 
 class _FullScreenMap extends StatelessWidget {
@@ -823,6 +1109,647 @@ class _FullScreenMap extends StatelessWidget {
       ),
     );
   }
+}
+
+class _MapEditor extends StatefulWidget {
+  const _MapEditor({
+    required this.state,
+    required this.map,
+    required this.entityId,
+  });
+  final AppState state;
+  final DreameMapData map;
+  final String entityId;
+
+  @override
+  State<_MapEditor> createState() => _MapEditorState();
+}
+
+class _MapEditorState extends State<_MapEditor> {
+  late DreameMapData _map = widget.map;
+  MapEdit? _pendingEdit;
+  MapEditKind mode = MapEditKind.split;
+  String? first, second;
+  Offset? start, end;
+  MapEdit? _settledSplit;
+  SplitDrag? _drag;
+  Offset? _pendingDown;
+  String? _validation;
+  bool get dragging => _drag != null;
+
+  void _settleSplit() {
+    final a = start, b = end, room = first;
+    _settledSplit = room == null || a == null || b == null
+        ? null
+        : MapEdit.drawSplit(_map, room, a, b);
+    _validation = _settledSplit?.validate(_map);
+    if (_settledSplit != null) {
+      start = _settledSplit!.start;
+      end = _settledSplit!.end;
+    }
+  }
+
+  bool saving = false;
+  String? failure;
+  late var names = {for (final id in _map.roomCenters.keys) id: _roomName(id)};
+  late var geometry = RoomLabelGeometry(_map);
+
+  String _roomName(String id) {
+    final segment = _map.segmentIdForRoom(id, widget.state.vacuumSegments);
+    return widget.state.mapRoomLabels
+            .where((label) => label.segmentId == segment)
+            .firstOrNull
+            ?.name ??
+        widget.state.vacuumSegments
+            .where((room) => room.id == segment)
+            .firstOrNull
+            ?.name ??
+        _map.roomName(id) ??
+        'Room $id';
+  }
+
+  MapEdit? get edit => switch (mode) {
+    MapEditKind.split => dragging ? null : _settledSplit,
+    MapEditKind.merge =>
+      first != null && second != null ? MapEdit.merge(first!, second!) : null,
+    MapEditKind.rename => null,
+  };
+
+  void reset() => setState(() {
+    first = null;
+    second = null;
+    start = null;
+    end = null;
+    failure = null;
+    _settledSplit = null;
+    _validation = null;
+    _drag = null;
+    _pendingDown = null;
+  });
+
+  void _splitByCarpet() {
+    final candidates = first != null
+        ? [MapEdit.byCarpet(_map, first!)]
+        : [for (final id in _map.roomCenters.keys) MapEdit.byCarpet(_map, id)];
+    final valid = candidates.whereType<MapEdit>().toList();
+    final candidate = valid.length == 1 ? valid.single : null;
+    setState(() {
+      if (candidate == null) {
+        failure = valid.length > 1
+            ? 'Tap a room to split.'
+            : 'No safe straight carpet split found.';
+        return;
+      }
+      first = candidate.room;
+      _settledSplit = candidate;
+      start = candidate.start;
+      end = candidate.end;
+      _validation = null;
+      failure = null;
+    });
+  }
+
+  Future<void> rename(String id) async {
+    if (saving) return;
+    final original = names[id]!;
+    final name = await showDialog<String>(
+      context: context,
+      builder: (_) => _RoomLabelDialog(name: original),
+    );
+    if (name != null && name != original && mounted) {
+      await apply(MapEdit.rename(id, name));
+    }
+  }
+
+  Future<void> apply(MapEdit operation) async {
+    if (saving) return;
+    final error = operation.validate(_map);
+    if (error != null) {
+      setState(() => failure = error);
+      return;
+    }
+    final previousName = names[operation.room];
+    setState(() {
+      saving = true;
+      failure = null;
+      _pendingEdit = operation;
+      if (operation.kind == MapEditKind.rename) {
+        names[operation.room] = operation.name!.trim();
+      }
+    });
+    try {
+      final updated = await widget.state.editDreameMap(
+        widget.entityId,
+        _map,
+        operation,
+      );
+      if (!mounted) return;
+      setState(() {
+        _map = updated;
+        geometry = RoomLabelGeometry(updated);
+        names = {for (final id in updated.roomCenters.keys) id: _roomName(id)};
+        if (operation.kind == MapEditKind.rename) {
+          names[operation.room] = operation.name!.trim();
+        }
+        first = null;
+        second = null;
+        start = null;
+        end = null;
+        _settledSplit = null;
+        _validation = null;
+      });
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          if (previousName != null) names[operation.room] = previousName;
+          failure = error.toString().replaceFirst('FormatException: ', '');
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          saving = false;
+          _pendingEdit = null;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final operation = edit;
+    final invalid = mode == MapEditKind.split
+        ? _validation
+        : operation?.validate(_map);
+    final instruction = switch (mode) {
+      MapEditKind.split =>
+        first == null
+            ? 'Tap a room to split'
+            : 'Draw a line or drag its handles',
+      MapEditKind.merge =>
+        first == null ? 'Tap the first room' : 'Tap an adjoining room',
+      MapEditKind.rename => 'Tap a room to rename',
+    };
+    final painter = _DreameMapPainter(_map, false);
+    return PopScope(
+      canPop: !saving,
+      child: Scaffold(
+        appBar: AppBar(title: const Text('Edit map')),
+        body: SafeArea(
+          child: Column(
+            children: [
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(24),
+                    child: ColoredBox(
+                      color: Colors.black,
+                      child: LayoutBuilder(
+                        builder: (context, constraints) {
+                          final size = constraints.biggest;
+                          final matrix = painter.transform(size);
+                          final inverse = Matrix4.inverted(matrix);
+                          Offset point(Offset local) =>
+                              MatrixUtils.transformPoint(inverse, local);
+                          void tap(Offset local) {
+                            final p = point(local);
+                            final id = _map.roomAt(p);
+                            setState(() {
+                              failure = null;
+                              if (first == null || mode == MapEditKind.rename) {
+                                first = id;
+                                return;
+                              }
+                              if (mode == MapEditKind.merge) {
+                                if (id != null && id != first) second = id;
+                                return;
+                              }
+                              if (start == null || end != null) {
+                                start = p;
+                                end = null;
+                                _settledSplit = null;
+                                _validation = null;
+                              } else {
+                                end = p;
+                                _settleSplit();
+                              }
+                            });
+                          }
+
+                          final canDraw =
+                              !saving &&
+                              first != null &&
+                              mode == MapEditKind.split;
+                          return GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTapUp: saving
+                                ? null
+                                : (event) => tap(event.localPosition),
+                            onPanDown: canDraw
+                                ? (event) => _pendingDown = event.localPosition
+                                : null,
+                            onPanStart: canDraw
+                                ? (event) {
+                                    final origin =
+                                        _pendingDown ?? event.localPosition;
+                                    final a = start == null
+                                        ? null
+                                        : MatrixUtils.transformPoint(
+                                            matrix,
+                                            start!,
+                                          );
+                                    final b = end == null
+                                        ? null
+                                        : MatrixUtils.transformPoint(
+                                            matrix,
+                                            end!,
+                                          );
+                                    final drag = SplitDrag.begin(origin, a, b);
+                                    setState(() {
+                                      _drag = drag;
+                                      _validation = null;
+                                      failure = null;
+                                      final (x, y) = drag.at(
+                                        event.localPosition,
+                                      );
+                                      start = point(x);
+                                      end = point(y);
+                                    });
+                                  }
+                                : null,
+                            onPanUpdate: canDraw
+                                ? (event) {
+                                    final drag = _drag;
+                                    if (drag == null) return;
+                                    final (x, y) = drag.at(event.localPosition);
+                                    setState(() {
+                                      start = point(x);
+                                      end = point(y);
+                                    });
+                                  }
+                                : null,
+                            onPanEnd: canDraw
+                                ? (_) => setState(() {
+                                    _drag = null;
+                                    _pendingDown = null;
+                                    _settleSplit();
+                                  })
+                                : null,
+                            onPanCancel: canDraw
+                                ? () => setState(() {
+                                    _drag = null;
+                                    _pendingDown = null;
+                                    start = _settledSplit?.start;
+                                    end = _settledSplit?.end;
+                                    _validation = _settledSplit?.validate(_map);
+                                  })
+                                : null,
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                RepaintBoundary(
+                                  child: CustomPaint(painter: painter),
+                                ),
+                                RepaintBoundary(
+                                  child: CustomPaint(
+                                    painter: _MapEditPreview(
+                                      map: _map,
+                                      matrix: matrix,
+                                      selected: {?first, ?second},
+                                      pending: _pendingEdit,
+                                    ),
+                                  ),
+                                ),
+                                for (final room in _map.roomCenters.entries)
+                                  _editorLabel(
+                                    room.key,
+                                    room.value,
+                                    matrix,
+                                    size,
+                                  ),
+                                IgnorePointer(
+                                  child: CustomPaint(
+                                    painter: _SplitLinePainter(
+                                      matrix: matrix,
+                                      start: start,
+                                      end: end,
+                                      valid: invalid == null,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    SegmentedButton<MapEditKind>(
+                      segments: const [
+                        ButtonSegment(
+                          value: MapEditKind.split,
+                          icon: Icon(Icons.call_split),
+                          label: Text('Split'),
+                        ),
+                        ButtonSegment(
+                          value: MapEditKind.merge,
+                          icon: Icon(Icons.merge_type),
+                          label: Text('Merge'),
+                        ),
+                      ],
+                      selected: {mode},
+                      onSelectionChanged: saving
+                          ? null
+                          : (value) {
+                              reset();
+                              setState(() => mode = value.single);
+                            },
+                    ),
+                    if (mode == MapEditKind.split) ...[
+                      const SizedBox(height: 8),
+                      OutlinedButton.icon(
+                        key: const ValueKey('split-by-carpet'),
+                        onPressed: saving || dragging ? null : _splitByCarpet,
+                        icon: const Icon(Icons.layers_outlined),
+                        label: const Text('Split by carpet'),
+                      ),
+                    ],
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      height: 44,
+                      child: Center(
+                        child: Text(
+                          failure ??
+                              (saving
+                                  ? 'Syncing with Dreame…'
+                                  : invalid ?? instruction),
+                          textAlign: TextAlign.center,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: failure != null || invalid != null
+                                ? Theme.of(context).colorScheme.error
+                                : null,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        OutlinedButton(
+                          onPressed: saving ? null : reset,
+                          child: const Text('Reset'),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: FilledButton(
+                            key: const ValueKey('apply-map-edit'),
+                            onPressed: saving
+                                ? null
+                                : (operation == null || invalid != null
+                                      ? null
+                                      : () => apply(operation)),
+                            child: Text(
+                              saving
+                                  ? 'Saving…'
+                                  : switch (mode) {
+                                      MapEditKind.split => 'Split room',
+                                      MapEditKind.merge => 'Merge rooms',
+                                      MapEditKind.rename => 'Rename room',
+                                    },
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _editorLabel(String id, Offset original, Matrix4 matrix, Size size) {
+    final text = names[id]!;
+    final style = Theme.of(context).textTheme.bodyMedium!.copyWith(
+      inherit: false,
+      color: ink,
+      fontSize: 11,
+      fontWeight: FontWeight.w700,
+      height: 1.2,
+      decoration: TextDecoration.none,
+    );
+    final scaler = MediaQuery.textScalerOf(context);
+    final direction = Directionality.of(context);
+    final span = TextSpan(text: text, style: style);
+    final measure = TextPainter(
+      text: span,
+      textDirection: direction,
+      textScaler: scaler,
+      maxLines: 1,
+      ellipsis: '…',
+    )..layout(maxWidth: math.max(1, size.width - 16));
+    final width = measure.width.ceilToDouble() + 12;
+    final height = measure.height.ceilToDouble() + 4;
+    measure.dispose();
+    final scale =
+        (MatrixUtils.transformPoint(matrix, const Offset(1, 0)) -
+                MatrixUtils.transformPoint(matrix, Offset.zero))
+            .distance;
+    final footprint = Size(width / scale, height / scale);
+    final area = geometry.bestRect(
+      id,
+      _map.rotation % 180 == 0 ? footprint : footprint.flipped,
+    );
+    final center = MatrixUtils.transformPoint(matrix, area?.center ?? original);
+    return Positioned(
+      left: (center.dx - width / 2).clamp(0.0, math.max(0, size.width - width)),
+      top: (center.dy - height / 2).clamp(
+        0.0,
+        math.max(0, size.height - height),
+      ),
+      width: width,
+      height: height,
+      child: Semantics(
+        button: true,
+        label: 'Rename $text',
+        child: GestureDetector(
+          onTap: saving ? null : () => rename(id),
+          child: Container(
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(5),
+            ),
+            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+            child: RichText(
+              text: span,
+              textDirection: direction,
+              textScaler: scaler,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _MapEditPreview extends CustomPainter {
+  const _MapEditPreview({
+    required this.map,
+    required this.matrix,
+    required this.selected,
+    this.pending,
+  });
+  final DreameMapData map;
+  final Matrix4 matrix;
+  final Set<String> selected;
+  final MapEdit? pending;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.save();
+    canvas.transform(matrix.storage);
+    final fill = Paint()
+      ..color = const Color(0xff137e75).withValues(alpha: .42);
+    for (final entry in map.layers.entries) {
+      if (entry.key >= 200 ||
+          !selected.contains((entry.key % 100).toString())) {
+        continue;
+      }
+      final runs = entry.value;
+      final path = Path();
+      for (var i = 0; i < runs.length; i += 3) {
+        path.addRect(
+          Rect.fromLTWH(
+            runs[i].toDouble(),
+            runs[i + 1].toDouble(),
+            runs[i + 2].toDouble(),
+            1,
+          ),
+        );
+      }
+      canvas.drawPath(path, fill);
+      final edit = pending;
+      if (edit?.kind == MapEditKind.split &&
+          edit!.room == (entry.key % 100).toString()) {
+        final a = edit.start!, d = edit.end! - a;
+        final side = Path();
+        for (var i = 0; i < runs.length; i += 3) {
+          for (var x = runs[i]; x < runs[i] + runs[i + 2]; x++) {
+            final y = runs[i + 1];
+            if (d.dx * (y + .5 - a.dy) - d.dy * (x + .5 - a.dx) > 0) {
+              side.addRect(Rect.fromLTWH(x.toDouble(), y.toDouble(), 1, 1));
+            }
+          }
+        }
+        canvas.drawPath(
+          side,
+          Paint()..color = const Color(0xffe1ad76).withValues(alpha: .8),
+        );
+      }
+    }
+    // Show Dreame's own detected carpet cells, not a guessed boundary.
+    final carpet = Paint()
+      ..color = const Color(0xfff9a825).withValues(alpha: .65);
+    final runs = map.carpetRuns;
+    for (var i = 0; i + 2 < runs.length; i += 3) {
+      if (runs[i + 2] <= 0) continue;
+      canvas.drawRect(
+        Rect.fromLTWH(
+          runs[i].toDouble(),
+          runs[i + 1].toDouble(),
+          runs[i + 2].toDouble(),
+          1,
+        ),
+        carpet,
+      );
+    }
+    // Some devices provide carpet regions instead of pixel detections.
+    final outline = Paint()
+      ..color = const Color(0xffffb300)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1;
+    final detected = map.rows('detected_carpets').toList();
+    // Show sensor detections preferentially, rather than duplicate manually
+    // configured carpet zones that need not match the physical floor.
+    final regions = detected.isNotEmpty || map.carpetRuns.isNotEmpty
+        ? detected
+        : map.rows('carpets');
+    {
+      for (final row in regions) {
+        if (row.length < 8 || (row.length > 13 && row[13] == true)) continue;
+        final points = [for (var i = 0; i < 8; i += 2) map.point(row, i)];
+        if (points.any((p) => p == null)) continue;
+        final path = Path()..moveTo(points.first!.dx, points.first!.dy);
+        for (final point in points.skip(1)) {
+          path.lineTo(point!.dx, point.dy);
+        }
+        path.close();
+        canvas.drawPath(path, outline);
+      }
+    }
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_MapEditPreview oldDelegate) =>
+      oldDelegate.map != map ||
+      oldDelegate.matrix != matrix ||
+      !setEquals(oldDelegate.selected, selected) ||
+      oldDelegate.pending != pending;
+}
+
+class _SplitLinePainter extends CustomPainter {
+  const _SplitLinePainter({
+    required this.matrix,
+    required this.start,
+    required this.end,
+    required this.valid,
+  });
+  final Matrix4 matrix;
+  final Offset? start, end;
+  final bool valid;
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (start == null) return;
+    final a = MatrixUtils.transformPoint(matrix, start!);
+    final b = MatrixUtils.transformPoint(matrix, end ?? start!);
+    final paint = Paint()
+      ..color = Colors.white
+      ..strokeWidth = 5
+      ..strokeCap = StrokeCap.round;
+    canvas.drawLine(a, b, paint);
+    paint
+      ..color = valid ? const Color(0xff137e75) : Colors.redAccent
+      ..strokeWidth = 3;
+    canvas.drawLine(a, b, paint);
+    for (final p in [a, b]) {
+      canvas.drawCircle(p, 6, Paint()..color = Colors.white);
+      canvas.drawCircle(p, 4, paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_SplitLinePainter oldDelegate) =>
+      oldDelegate.matrix != matrix ||
+      oldDelegate.start != start ||
+      oldDelegate.end != end ||
+      oldDelegate.valid != valid;
 }
 
 class _NotificationHistory extends StatelessWidget {
@@ -987,32 +1914,18 @@ class _NotificationRow extends StatelessWidget {
 }
 
 class _RoomLabelDialog extends StatefulWidget {
-  const _RoomLabelDialog({
-    required this.segments,
-    required this.unavailableSegmentIds,
-    this.initialName,
-    this.initialSegmentId,
-  });
+  const _RoomLabelDialog({required this.name});
 
-  final String? initialName;
-  final String? initialSegmentId;
-  final List<VacuumSegment> segments;
-  final Set<String> unavailableSegmentIds;
+  final String name;
 
   @override
   State<_RoomLabelDialog> createState() => _RoomLabelDialogState();
 }
 
 class _RoomLabelDialogState extends State<_RoomLabelDialog> {
-  late final _controller = TextEditingController(text: widget.initialName);
-  late String? _segmentId =
-      widget.initialSegmentId ??
-      widget.segments
-          .where(
-            (segment) => !widget.unavailableSegmentIds.contains(segment.id),
-          )
-          .firstOrNull
-          ?.id;
+  late final _controller = TextEditingController(
+    text: widget.name,
+  )..selection = TextSelection(baseOffset: 0, extentOffset: widget.name.length);
 
   @override
   void dispose() {
@@ -1022,65 +1935,27 @@ class _RoomLabelDialogState extends State<_RoomLabelDialog> {
 
   void _submit() {
     final name = _controller.text.trim();
-    if (name.isNotEmpty && _segmentId != null) {
-      Navigator.pop(
-        context,
-        _RoomLabelResult(name: name, segmentId: _segmentId),
-      );
-    }
+    if (name.isNotEmpty) Navigator.pop(context, name);
   }
 
   @override
   Widget build(BuildContext context) => AlertDialog(
-    title: Text(widget.initialName == null ? 'Label this room' : 'Rename room'),
-    content: Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        if (widget.segments.isNotEmpty) ...[
-          DropdownButtonFormField<String>(
-            initialValue: _segmentId,
-            decoration: const InputDecoration(labelText: 'Vacuum room'),
-            onTap: () => FocusManager.instance.primaryFocus?.unfocus(),
-            items: [
-              for (final segment in widget.segments)
-                DropdownMenuItem(
-                  value: segment.id,
-                  enabled:
-                      segment.id == widget.initialSegmentId ||
-                      !widget.unavailableSegmentIds.contains(segment.id),
-                  child: OptionLabel(value: segment.name, field: 'Vacuum room'),
-                ),
-            ],
-            onChanged: (value) => setState(() => _segmentId = value),
-          ),
-          const SizedBox(height: 14),
-        ],
-        TextField(
-          controller: _controller,
-          textCapitalization: TextCapitalization.words,
-          decoration: const InputDecoration(labelText: 'Display name'),
-          onSubmitted: (_) => _submit(),
-        ),
-      ],
+    title: const Text('Rename room'),
+    content: TextField(
+      controller: _controller,
+      autofocus: true,
+      textCapitalization: TextCapitalization.words,
+      decoration: const InputDecoration(labelText: 'Display name'),
+      onSubmitted: (_) => _submit(),
     ),
     actions: [
       TextButton(
         onPressed: () => Navigator.pop(context),
         child: const Text('Cancel'),
       ),
-      FilledButton(
-        onPressed: _submit,
-        child: Text(widget.initialName == null ? 'Add label' : 'Save name'),
-      ),
+      FilledButton(onPressed: _submit, child: const Text('Save name')),
     ],
   );
-}
-
-class _RoomLabelResult {
-  const _RoomLabelResult({required this.name, required this.segmentId});
-
-  final String name;
-  final String? segmentId;
 }
 
 class _Metric extends StatelessWidget {

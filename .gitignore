@@ -49,3 +49,6 @@ app.*.map.json
 
 # Local Serena agent state
 .serena/
+
+# Local test and profiling evidence
+/artifacts/

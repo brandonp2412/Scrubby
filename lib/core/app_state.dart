@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import 'home_assistant.dart';
+import 'map_edit.dart';
 import 'notifications.dart';
 import '../logging.dart';
 
@@ -176,6 +177,12 @@ class AppState extends ChangeNotifier {
   static const _notificationVacuumNamesKey = 'notification_vacuum_names';
   static const _scheduleOrderKey = 'schedule_order';
   static const _notificationHistoryKey = 'notification_history';
+  static const _mapCacheKey = 'vacuum_map_cache';
+  Future<void> _mapCacheWrite = Future<void>.value();
+  String? _lastMapCache;
+  Timer? _restoreRetry;
+  int _restoreGeneration = 0;
+  bool _disposed = false;
   final FlutterSecureStorage _secureStorage;
   final VacuumNotificationPresenter _notificationPresenter;
   HomeAssistantClient? _client;
@@ -234,6 +241,8 @@ class AppState extends ChangeNotifier {
   List<VacuumSegment> segmentsForVacuum(String entityId) =>
       _vacuumSegments[entityId] ?? const [];
   String segmentNameFor(String entityId, VacuumSegment segment) {
+    final pending = pendingRoomName(entityId, segment.id);
+    if (pending != null) return pending;
     final labels = _mapRoomLabels[entityId] ?? const [];
     final match = labels.where((label) => label.segmentId == segment.id);
     return match.isEmpty ? segment.name : match.first.name;
@@ -267,7 +276,20 @@ class AppState extends ChangeNotifier {
       _restoreVacuumNames(credentials[_vacuumNamesKey]);
       await _restoreNotificationHistory(credentials[_notificationHistoryKey]);
       if (savedUrl != null && token != null) {
-        await login(savedUrl!, token, persist: false);
+        final cached = _decodeMapCache(credentials[_mapCacheKey], savedUrl!);
+        if (cached.isNotEmpty) {
+          talker.info('Restored vacuum dashboard from the map cache');
+          vacuums = cached.map(_withDisplayName).toList();
+          homeName = _cachedHomeName(credentials[_mapCacheKey]);
+          connectionStatus = HomeAssistantConnectionStatus.offline;
+          isInitialized = true;
+          notifyListeners();
+          unawaited(
+            _restoreCachedSession(savedUrl!, token, ++_restoreGeneration),
+          );
+        } else {
+          await login(savedUrl!, token, persist: false);
+        }
       }
     } catch (error, stackTrace) {
       if (error is HomeAssistantAuthenticationException) {
@@ -293,15 +315,54 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> login(String url, String token, {bool persist = true}) async {
+    if (persist) {
+      ++_restoreGeneration;
+      _restoreRetry?.cancel();
+    }
+    final generation = _restoreGeneration;
     talker.info('Connecting to Home Assistant');
-    final client = HomeAssistantClient(url, token.trim());
+    final normalizedUrl = url.trim().replaceFirst(RegExp(r'/$'), '');
+    await _mapCacheWrite;
+    final sameAccount =
+        !persist ||
+        (await _secureStorage.read(key: _urlKey) == normalizedUrl &&
+            await _secureStorage.read(key: _tokenKey) == token.trim());
+    final cache = sameAccount
+        ? await _secureStorage.read(key: _mapCacheKey)
+        : null;
+    final cachedFrames = _decodeMapFrames(cache, normalizedUrl);
+    final cachedVacuums = _decodeMapCache(
+      cache,
+      normalizedUrl,
+      frames: cachedFrames,
+    );
+    final client = HomeAssistantClient(
+      url,
+      token.trim(),
+      cachedMapFrames: cachedFrames,
+      cachedMapIdentities: {
+        for (final vacuum in cachedVacuums)
+          if (vacuum.mapIdentity != null) vacuum.entityId: vacuum.mapIdentity!,
+      },
+    );
     try {
       final location = await client.connect();
-      final entities = await client.fetchVacuums();
+      var entities = await client.fetchVacuums();
+      if (_disposed || generation != _restoreGeneration) {
+        await client.close();
+        return;
+      }
       if (entities.isEmpty) {
         throw Exception('Connected, but no vacuum entities were found.');
       }
+      // Download the map while credentials and notification state are saved.
+      client.refreshMaps();
       if (persist) {
+        if (!sameAccount) {
+          await _mapCacheWrite;
+          await _secureStorage.delete(key: _mapCacheKey);
+          _lastMapCache = null;
+        }
         await _secureStorage.write(key: _urlKey, value: client.baseUrl);
         await _secureStorage.write(key: _tokenKey, value: token.trim());
       }
@@ -316,6 +377,10 @@ class AppState extends ChangeNotifier {
       await _notificationSubscription?.cancel();
       await _connectionSubscription?.cancel();
       await _client?.close();
+      if (_disposed || generation != _restoreGeneration) {
+        await client.close();
+        return;
+      }
       _client = client;
       _vacuumSubscription = client.vacuumUpdates.listen(_applyVacuumUpdate);
       _notificationSubscription = client.notificationUpdates.listen(
@@ -324,17 +389,23 @@ class AppState extends ChangeNotifier {
       _connectionSubscription = client.connectionUpdates.listen(
         _updateConnectionStatus,
       );
+      // Include any frame that completed before the subscription was attached.
+      entities = await client.fetchVacuums();
       connectionStatus = client.connectionStatus;
       homeName = location;
+      final previousId = !persist && vacuums.isNotEmpty
+          ? vacuum.entityId
+          : null;
       vacuums = entities.map(_withDisplayName).toList(growable: false);
-      selectedVacuum = 0;
+      _saveMapCache(client.baseUrl, vacuums);
+      final index = vacuums.indexWhere((v) => v.entityId == previousId);
+      selectedVacuum = index < 0 ? 0 : index;
       isDemo = false;
       savedUrl = client.baseUrl;
       restoreError = null;
       // Show the vacuum state as soon as the WebSocket is ready.
       // Maps, rooms, settings and schedules are optional for the first frame.
       notifyListeners();
-      client.refreshMaps();
       unawaited(_loadOptionalVacuumData(client));
       unawaited(_notificationPresenter.requestPermissions());
       if (!identical(_client, client)) return;
@@ -371,11 +442,143 @@ class AppState extends ChangeNotifier {
     if (updated.isEmpty) return;
     final selectedId = vacuums.isEmpty ? null : vacuum.entityId;
     vacuums = updated.map(_withDisplayName).toList(growable: false);
+    final client = _client;
+    if (client != null) _saveMapCache(client.baseUrl, vacuums);
     final matchingIndex = selectedId == null
         ? -1
         : vacuums.indexWhere((item) => item.entityId == selectedId);
     selectedVacuum = matchingIndex >= 0 ? matchingIndex : 0;
     notifyListeners();
+  }
+
+  String _cachedHomeName(String? raw) {
+    try {
+      return (jsonDecode(raw!) as Map)['home'] as String? ?? 'Home';
+    } catch (_) {
+      return 'Home';
+    }
+  }
+
+  Map<String, Map<String, Uint8List>> _decodeMapFrames(
+    String? raw,
+    String url,
+  ) {
+    if (raw == null) return {};
+    try {
+      final data = jsonDecode(raw) as Map;
+      if (data['url'] != url) return {};
+      final frames = <String, Map<String, Uint8List>>{};
+      if (data['version'] == 3) {
+        for (final robot in (data['frames'] as Map).entries) {
+          frames[robot.key as String] = {
+            for (final frame in (robot.value as Map).entries)
+              frame.key as String: base64Decode(frame.value as String),
+          };
+        }
+      } else if (data['version'] == 2) {
+        for (final item in (data['robots'] as List).whereType<Map>()) {
+          if (item['image'] is String && item['identity'] is String) {
+            frames[item['id'] as String] = {
+              item['identity'] as String: base64Decode(item['image'] as String),
+            };
+          }
+        }
+      }
+      return frames;
+    } catch (error, stackTrace) {
+      talker.handle(error, stackTrace, 'Could not restore cached map frames');
+      return {};
+    }
+  }
+
+  List<VacuumEntity> _decodeMapCache(
+    String? raw,
+    String url, {
+    Map<String, Map<String, Uint8List>>? frames,
+  }) {
+    if (raw == null) return [];
+    try {
+      final data = jsonDecode(raw) as Map;
+      if (data['url'] != url || ![2, 3].contains(data['version'])) return [];
+      frames ??= _decodeMapFrames(raw, url);
+      if (frames.isEmpty) return [];
+      return [
+        for (final item in (data['robots'] as List).whereType<Map>())
+          VacuumEntity(
+            entityId: item['id'] as String,
+            name: item['name'] as String,
+            state: 'unknown',
+            battery: null,
+            mapIdentity: item['identity'] as String?,
+            mapImage: frames[item['id']]?[item['identity']],
+          ),
+      ];
+    } catch (error, stackTrace) {
+      talker.handle(error, stackTrace, 'Could not restore cached maps');
+      return [];
+    }
+  }
+
+  Future<void> _restoreCachedSession(
+    String url,
+    String token,
+    int generation,
+  ) async {
+    try {
+      await login(url, token, persist: false);
+    } catch (error) {
+      if (_disposed || generation != _restoreGeneration) return;
+      if (error is HomeAssistantAuthenticationException) {
+        await _secureStorage.delete(key: _tokenKey);
+        await _secureStorage.delete(key: _mapCacheKey);
+        vacuums = [];
+        restoreError =
+            'Your Home Assistant session has expired. Enter a new access token to reconnect.';
+        notifyListeners();
+        return;
+      }
+      _restoreRetry = Timer(const Duration(seconds: 5), () {
+        if (!_disposed && generation == _restoreGeneration) {
+          unawaited(_restoreCachedSession(url, token, generation));
+        }
+      });
+    }
+  }
+
+  void _saveMapCache(String url, List<VacuumEntity> entities) {
+    final frames = _client?.cachedMapFrames;
+    if (frames == null || frames.isEmpty) return;
+    final encoded = jsonEncode({
+      'version': 3,
+      'url': url,
+      'home': homeName,
+      'robots': [
+        for (final entity in entities)
+          {
+            'id': entity.entityId,
+            'name': entity.name,
+            'identity': entity.mapIdentity,
+          },
+      ],
+      'frames': {
+        for (final robot in frames.entries)
+          robot.key: {
+            for (final frame in robot.value.entries)
+              frame.key: base64Encode(frame.value),
+          },
+      },
+    });
+    if (encoded == _lastMapCache) return;
+    _lastMapCache = encoded;
+    // Serialize complete snapshots so older frames cannot overwrite newer ones.
+    _mapCacheWrite = _mapCacheWrite.then((_) async {
+      try {
+        await _secureStorage.write(key: _mapCacheKey, value: encoded);
+      } catch (error, stackTrace) {
+        _lastMapCache = null;
+        talker.handle(error, stackTrace, 'Could not cache vacuum maps');
+      }
+    });
   }
 
   void _showNotification(DreameNotification notification) {
@@ -551,6 +754,8 @@ class AppState extends ChangeNotifier {
   }
 
   void startDemo() {
+    ++_restoreGeneration;
+    _restoreRetry?.cancel();
     talker.info('Started demo mode');
     _vacuumSubscription?.cancel();
     _vacuumSubscription = null;
@@ -782,7 +987,8 @@ class AppState extends ChangeNotifier {
     try {
       talker.info('Setting vacuum fan speed');
       if (!isDemo) {
-        await _client?.callVacuumService(
+        if (_client == null) throw StateError('Home Assistant is offline');
+        await _client!.callVacuumService(
           'set_fan_speed',
           targetVacuumId,
           data: {'fan_speed': speed},
@@ -905,6 +1111,76 @@ class AppState extends ChangeNotifier {
     await _secureStorage.write(key: _roomLabelsKey, value: encoded);
   }
 
+  Future<DreameMapData> prepareDreameMapEdit(
+    String entityId,
+    String? floorId,
+  ) async {
+    final client = _client;
+    if (isDemo || client == null || isBusy || vacuum.entityId != entityId) {
+      throw const FormatException('The vacuum is not ready to edit.');
+    }
+    final map = await client.prepareDreameMapEdit(entityId, floorId);
+    if (!identical(_client, client) || vacuum.entityId != entityId) {
+      throw const FormatException('The selected vacuum changed.');
+    }
+    return map;
+  }
+
+  final _pendingRoomNames = <(String, String), String>{};
+  String? pendingRoomName(String entityId, String segmentId) =>
+      _pendingRoomNames[(entityId, segmentId)];
+
+  Future<DreameMapData> editDreameMap(
+    String entityId,
+    DreameMapData before,
+    MapEdit edit,
+  ) async {
+    final client = _client;
+    if (isDemo || client == null || isBusy || vacuum.entityId != entityId) {
+      throw const FormatException('The vacuum is not ready to edit.');
+    }
+    final segment = before.segmentIdForRoom(edit.room, vacuumSegments);
+    if (edit.kind == MapEditKind.rename) {
+      _pendingRoomNames[(entityId, segment)] = edit.name!.trim();
+    }
+    isBusy = true;
+    notifyListeners();
+    try {
+      final updated = await client.editDreameMap(entityId, before, edit);
+      if (identical(_client, client)) {
+        // Retire overrides for edited segments so native room names win.
+        final labels = _mapRoomLabels[entityId];
+        if (labels != null) {
+          final edited = {
+            before.segmentIdForRoom(edit.room, vacuumSegments),
+            if (edit.other != null)
+              before.segmentIdForRoom(edit.other!, vacuumSegments),
+          };
+          labels.removeWhere((label) => edited.contains(label.segmentId));
+          await _persistRoomLabels();
+        }
+        if (edit.kind == MapEditKind.rename) {
+          final rooms = _vacuumSegments[entityId];
+          if (rooms != null) {
+            _vacuumSegments[entityId] = [
+              for (final room in rooms)
+                if (room.id == segment)
+                  VacuumSegment(id: room.id, name: edit.name!.trim())
+                else
+                  room,
+            ];
+          }
+        }
+        await refreshRooms();
+      }
+      return updated;
+    } finally {
+      _pendingRoomNames.remove((entityId, segment));
+      isBusy = false;
+      notifyListeners();
+    }
+  }
+
   Future<void> refreshRooms() async {
     await _loadVacuumSegments();
     notifyListeners();
@@ -972,7 +1248,10 @@ class AppState extends ChangeNotifier {
     notifyListeners();
     try {
       talker.info('Running vacuum service: $service');
-      if (!isDemo) await _client?.callVacuumService(service, targetVacuumId);
+      if (!isDemo) {
+        if (_client == null) throw StateError('Home Assistant is offline');
+        await _client!.callVacuumService(service, targetVacuumId);
+      }
       _updateVacuum(
         targetVacuumId,
         (current) => current.copyWith(state: newState),
@@ -1183,6 +1462,8 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> logout() async {
+    ++_restoreGeneration;
+    _restoreRetry?.cancel();
     await stopBackgroundNotificationService();
     await _secureStorage.delete(key: _urlKey);
     await _secureStorage.delete(key: _tokenKey);
@@ -1199,6 +1480,9 @@ class AppState extends ChangeNotifier {
     _connectionSubscription = null;
     await _client?.close();
     _client = null;
+    await _mapCacheWrite;
+    await _secureStorage.delete(key: _mapCacheKey);
+    _lastMapCache = null;
     vacuums = [];
     selectedVacuum = 0;
     _mapRoomLabels.clear();
@@ -1293,6 +1577,9 @@ class AppState extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
+    ++_restoreGeneration;
+    _restoreRetry?.cancel();
     _vacuumSubscription?.cancel();
     _notificationSubscription?.cancel();
     _connectionSubscription?.cancel();
