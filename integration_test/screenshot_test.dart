@@ -9,10 +9,41 @@ import 'package:scrubby/core/app_state.dart';
 import 'package:scrubby/core/home_assistant.dart';
 import 'package:scrubby/screens/dashboard_shell.dart';
 import 'package:scrubby/screens/login_screen.dart';
+import 'package:scrubby/screens/history_page.dart';
 import 'package:scrubby/theme.dart';
 
-const _demoMapPng =
-    'iVBORw0KGgoAAAANSUhEUgAAAPAAAACgEAIAAADtKapxAAADeklEQVR42u3csU7qYBiA4faEC2D3RlxIXIxxdWI3JkwOUobKIAzSBR2cTIw7k6sxLiQuXATrvzh5B3XwDC4YagELfZ7JSFuSj79vmkIahxDCfB4BUDH/jABAoAEQaACBBkCgAeqlscxGp53h6LxrWPyVx/ury7ubMkewhtnGte0KGqCiBBpAoAEoomEErFucxWdx9vM2eZo/5KlZsV3r+Wvd/rzCy6ztFQR6nA3648zHRhlJNIiSP3t3a5hfyqJ+lK1vbbvFAVBRAg0g0AAINIBAAyDQAAINgEADINAAAg2AQAMINAACDYBAAwg0AMV5YD9bYNJ+OX66LXWIZtQyRwQaVu61OWtNgzkg0FA5hx/7bwd7Eo9AQ+W0J0fPJxelAt2ZjaZdk2S7+JIQQKABEGgAgQZAoAEEGgCBBkCgAQQaAIEGEGgABBoAgQYQaAAEGkCgARBoAIEGQKABEGgAgQZAoAEEGgCBBkCgAQQaAIEGEGgABBpAoAEQaAAEGkCgARBoAIEGQKABEGgAgQZAoAEEGgCBBqi9RvlDJOngOkmNku3Vi4bvvYWv5mn+kP9f4XEWn8XZz9tAhQIN2275vAoxm+QWB4BAAyDQADsgDiGE+bzOI5i0X46fbl+bs9Y0HH7svx3stSdHzycXFgfgChoAgQYQaAAEGkCgARBoAJb6md1pZzg67xrWbni8v7q8uym6lzUAmz8fXUEDVJRAAwg0AEV43OhWWvRU4i8eiQmrOpsWnVPL7FX+fFxBoMfZoD/OfMzVkUSDKNnoO1oD7Lgs6kfZ5s9HtzgAKkqgAQQaAIEGEGgABBpAoAEQaAAEGkCgARBoAIEGQKABEGgAgQZAoAEEGgCBBhBoAAQaAIEGEGgABBpAoAEQaAAEGkCgAfithhHUzaT9cvx0W3i3ZtQyOxBo1uq1OWtNgzmAQFM5hx/7bwd7sg4CTeW0J0fPJxeFA92ZjaZd04NN8iUhgEADINAAAg2AQAMINAACDYBAAwg0AAININAACDQAAg0g0AAINIBAAyDQAAINgEADINAAAg2AQAMINAACDYBAAwg0AAININAACDRAjTXKHyJJB9dJapR11ouG770C2+dp/pCncRafxdmiV7/+/r7N9/+DQEOB4K5jL1GmztziABBoAAQaYAfEIYQwnxsEgCtoAAQaQKABEGiAuvgEJoTWvwdNdZkAAAAASUVORK5CYII=';
+// Synthetic floor plan, never a real customer's map.
+Uint8List _demoMap({bool editable = true}) => Uint8List.fromList(
+  utf8.encode(
+    jsonEncode({
+      if (editable) 'saved_map_id': 32,
+      'size': [0, 0, 0, 0, 32, 24, 50, 0],
+      'data': {
+        '1': [
+          for (var y = 0; y < 12; y++) ...[0, y, 14],
+        ],
+        '2': [
+          for (var y = 0; y < 16; y++) ...[14, y, 18],
+        ],
+        '3': [
+          for (var y = 12; y < 24; y++) ...[0, y, 14],
+        ],
+        '4': [
+          for (var y = 16; y < 24; y++) ...[14, y, 18],
+        ],
+      },
+      'segments': [
+        [1, 350, 300],
+        [2, 1150, 400],
+        [3, 350, 900],
+        [4, 1150, 1000],
+      ],
+      'detected_carpets': [
+        [1100, 0, 1600, 0, 1600, 800, 1100, 800],
+      ],
+    }),
+  ),
+);
 
 class _FakeSecureStorage extends FlutterSecureStorage {
   const _FakeSecureStorage();
@@ -31,16 +62,15 @@ class _FakeSecureStorage extends FlutterSecureStorage {
 AppState _buildState() {
   final state = AppState(secureStorage: const _FakeSecureStorage())
     ..startDemo();
-  state.mapRoomLabels.clear();
-  state.vacuums = [
-    VacuumEntity(
-      entityId: state.vacuums[0].entityId,
-      name: 'FloorSlut',
-      state: state.vacuums[0].state,
-      battery: state.vacuums[0].battery,
-      mapImage: base64Decode(_demoMapPng),
-    ),
-  ];
+  state.vacuums[0] = VacuumEntity(
+    entityId: state.vacuums[0].entityId,
+    name: 'FloorSlut',
+    state: state.vacuums[0].state,
+    battery: state.vacuums[0].battery,
+    mapImage: _demoMap(),
+    fanSpeed: 'Balanced',
+    fanSpeeds: ['Quiet', 'Balanced', 'Turbo'],
+  );
 
   state.schedules.addAll([
     const CleaningSchedule(
@@ -68,6 +98,33 @@ AppState _buildState() {
     ),
   ]);
 
+  for (final (title, body, category) in [
+    (
+      'Cleaning completed',
+      'Whole home · 68 m² in 42 min',
+      DreameNotificationCategory.cleanup,
+    ),
+    (
+      'Mop pads washed',
+      'Ready for the next clean',
+      DreameNotificationCategory.information,
+    ),
+    (
+      'Filter maintenance',
+      'Check the dust filter',
+      DreameNotificationCategory.consumable,
+    ),
+  ]) {
+    state.notificationHistory.add(
+      VacuumNotificationRecord(
+        category: category,
+        entityId: 'vacuum.orbit',
+        title: title,
+        body: body,
+        createdAt: DateTime(2026, 8, 6, 9, 12),
+      ),
+    );
+  }
   return state;
 }
 
@@ -109,7 +166,10 @@ Future<void> _pumpDashboard(
   await tester.pumpWidget(
     MaterialApp(
       theme: buildTheme(),
-      home: DashboardShell(state: state),
+      home: TickerMode(
+        enabled: !state.vacuum.isCleaning,
+        child: DashboardShell(state: state),
+      ),
     ),
   );
   await tester.pumpAndSettle();
@@ -118,59 +178,238 @@ Future<void> _pumpDashboard(
 
 const _only = String.fromEnvironment('SCREENSHOT_ONLY');
 
-bool _skip(String name) => _only.isNotEmpty && _only != name;
-
 void main() {
   final binding = IntegrationTestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(() => FlutterSecureStorage.setMockInitialValues({}));
+  final full = kIsWeb && Uri.base.queryParameters['gallery'] == 'full';
 
-  group('Generate default screenshots', () {
-    testWidgets('HomePage', (tester) async {
+  Future<void> tap(WidgetTester tester, Finder target) async {
+    await tester.ensureVisible(target);
+    await tester.tap(target);
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> settings(WidgetTester tester, AppState state) async {
+    await tap(tester, find.text(state.vacuum.name).last);
+  }
+
+  Future<void> map(WidgetTester tester) async {
+    final preview = find.byKey(const ValueKey('home-map-preview'));
+    await tester.ensureVisible(preview);
+    // Tap the edge rather than a room label, which opens its rename dialog.
+    final rect = tester.getRect(preview);
+    await tester.tapAt(rect.topLeft + const Offset(18, 18));
+    await tester.pumpAndSettle();
+    expect(find.text('Edit map'), findsOneWidget);
+  }
+
+  void scene(
+    String name,
+    Future<void> Function(WidgetTester, AppState) open, {
+    int? store,
+    int tab = 0,
+    void Function(AppState)? configure,
+  }) {
+    if (!full && store == null) return;
+    testWidgets(name, (tester) async {
       final state = _buildState();
-      await _pumpDashboard(tester, state);
-      await _tapDashboardTab(tester, 1);
-      await _tapDashboardTab(tester, 0);
+      configure?.call(state);
+      addTearDown(state.dispose);
+      await _pumpDashboard(tester, state, tab: tab);
+      await open(tester, state);
       await _takeScreenshot(
         binding: binding,
         tester: tester,
-        screenshotName: '1_en-US',
+        screenshotName: full ? 'full-$name' : '${store}_en-US',
       );
-    }, skip: _skip('HomePage'));
+      await tester.pumpWidget(const SizedBox.shrink());
+    }, skip: _only.isNotEmpty && _only != name);
+  }
 
-    testWidgets('SchedulesPage', (tester) async {
-      final state = _buildState();
-      await _pumpDashboard(tester, state, tab: 1);
-      await _takeScreenshot(
-        binding: binding,
-        tester: tester,
-        screenshotName: '2_en-US',
+  scene('home', (tester, state) async {}, store: 1);
+  scene('schedules', (tester, state) async {}, tab: 1, store: 2);
+  scene('rooms', (tester, state) async {}, tab: 2, store: 3);
+  scene('settings', settings, store: 4);
+  scene('map-editor', (tester, state) => map(tester), store: 5);
+  scene(
+    'history',
+    (tester, state) => tap(tester, find.text('Today at a glance')),
+    store: 6,
+  );
+  scene(
+    'schedule-create',
+    (tester, state) => tap(tester, find.text('New schedule')),
+    tab: 1,
+    store: 7,
+  );
+  scene(
+    'notifications',
+    (tester, state) => tap(tester, find.text('Notification history')),
+    store: 8,
+  );
+  scene(
+    'schedule-edit',
+    (tester, state) => tap(tester, find.text('Weekday morning')),
+    tab: 1,
+  );
+  scene(
+    'schedule-delete',
+    (tester, state) => tap(tester, find.byTooltip('Delete schedule').first),
+    tab: 1,
+  );
+  scene('room-selection', (tester, state) async {
+    await tap(tester, find.text('Kitchen'));
+    await tap(tester, find.text('Living room'));
+    await tester.ensureVisible(find.text('Kitchen'));
+    await tester.pumpAndSettle();
+  }, tab: 2);
+  scene('suction-picker', (tester, state) => tap(tester, find.text('Suction')));
+  scene('map-rename', (tester, state) async {
+    await map(tester);
+    await tap(tester, find.text('Bedroom', findRichText: true));
+  });
+  scene('map-split', (tester, state) async {
+    await map(tester);
+    await tap(tester, find.text('Split by carpet'));
+  });
+  scene('map-merge', (tester, state) async {
+    await map(tester);
+    await tap(tester, find.text('Merge'));
+  });
+  scene('vacuum-rename', (tester, state) async {
+    await settings(tester, state);
+    await tap(tester, find.byKey(const ValueKey('edit-vacuum-name')));
+  });
+  Future<void> searchSettings(WidgetTester tester, String query) async {
+    final field = tester.widget<TextField>(find.byType(TextField).first);
+    field.controller!.text = query;
+    field.onChanged!(query);
+    await tester.pumpAndSettle();
+  }
+
+  scene('settings-search', (tester, state) async {
+    await settings(tester, state);
+    await searchSettings(tester, 'carpet');
+    expect(find.text('Carpet cleaning mode'), findsOneWidget);
+    expect(find.text('Cleaning mode'), findsNothing);
+  });
+  scene('settings-search-empty', (tester, state) async {
+    await settings(tester, state);
+    await searchSettings(tester, 'no matching setting');
+    expect(find.text('No settings found'), findsOneWidget);
+  });
+  scene('settings-carpet-picker', (tester, state) async {
+    await settings(tester, state);
+    await tap(tester, find.text('Intensive'));
+  });
+  scene('logout-confirmation', (tester, state) async {
+    final mobile = find.byTooltip('Disconnect');
+    await tap(
+      tester,
+      mobile.evaluate().isNotEmpty
+          ? mobile.first
+          : find.text('Disconnect').first,
+    );
+  });
+  for (final metric in HistoryMetric.values.where(
+    (m) => m != HistoryMetric.overview,
+  )) {
+    scene('history-${metric.name}', (tester, state) async {
+      await tap(tester, find.text('Today at a glance'));
+      await tap(
+        tester,
+        find.text(switch (metric) {
+          HistoryMetric.travelled => 'Travelled',
+          HistoryMetric.cleaned => 'Cleaned',
+          HistoryMetric.runTime => 'Run time',
+          _ => 'Overview',
+        }),
       );
-    }, skip: _skip('SchedulesPage'));
+    });
+  }
 
-    testWidgets('RoomsPage', (tester) async {
-      final state = _buildState();
-      await _pumpDashboard(tester, state, tab: 2);
-      await _takeScreenshot(
-        binding: binding,
-        tester: tester,
-        screenshotName: '3_en-US',
+  scene(
+    'vacuum-picker',
+    (tester, state) => tap(tester, find.byTooltip('Select vacuum')),
+  );
+  scene(
+    'home-cleaning',
+    (tester, state) async {},
+    configure: (state) =>
+        state.vacuums[0] = state.vacuum.copyWith(state: 'cleaning'),
+  );
+  scene(
+    'home-paused',
+    (tester, state) async {},
+    configure: (state) =>
+        state.vacuums[0] = state.vacuum.copyWith(state: 'paused'),
+  );
+  scene(
+    'home-offline',
+    (tester, state) async {},
+    configure: (state) {
+      state.isDemo = false;
+      state.connectionStatus = HomeAssistantConnectionStatus.offline;
+    },
+  );
+  scene(
+    'map-read-only',
+    (tester, state) async {
+      final preview = find.byKey(const ValueKey('home-map-preview'));
+      await tester.ensureVisible(preview);
+      await tester.tapAt(
+        tester.getRect(preview).topLeft + const Offset(18, 18),
       );
-    }, skip: _skip('RoomsPage'));
-
-    testWidgets('SettingsPage', (tester) async {
-      final state = _buildState();
-      await _pumpDashboard(tester, state);
-      await tester.tap(find.text(state.vacuum.name));
       await tester.pumpAndSettle();
-      await _takeScreenshot(
-        binding: binding,
-        tester: tester,
-        screenshotName: '4_en-US',
+      expect(find.text('${state.vacuum.name} map'), findsOneWidget);
+    },
+    configure: (state) {
+      state.vacuums[0] = VacuumEntity(
+        entityId: state.vacuum.entityId,
+        name: state.vacuum.name,
+        state: 'docked',
+        battery: 86,
+        fanSpeed: 'Balanced',
+        mapImage: _demoMap(editable: false),
       );
-    }, skip: _skip('SettingsPage'));
+    },
+  );
+  scene(
+    'notifications-empty',
+    (tester, state) => tap(tester, find.text('Notification history')),
+    configure: (state) => state.notificationHistory.clear(),
+  );
+  scene('schedule-time-picker', (tester, state) async {
+    await tap(tester, find.text('New schedule'));
+    await tap(tester, find.text('Start time'));
+  }, tab: 1);
+  scene(
+    'schedules-empty',
+    (tester, state) async {},
+    tab: 1,
+    configure: (state) => state.schedules.clear(),
+  );
+  scene('rooms-cleaning-mode', (tester, state) async {
+    await tap(tester, find.byKey(const ValueKey('manual-cleaning-mode')));
+  }, tab: 2);
+  scene('rooms-selected-controls', (tester, state) async {
+    await tap(tester, find.text('Kitchen'));
+    await tap(tester, find.text('Living room'));
+    await tester.ensureVisible(find.text('Clean 2 rooms'));
+  }, tab: 2);
+  scene(
+    'settings-empty',
+    (tester, state) => settings(tester, state),
+    configure: (state) {
+      state.vacuums[1] = state.vacuums[1].copyWith(state: 'docked');
+      state.selectedVacuum = 1;
+    },
+  );
 
-    testWidgets('LoginScreen', (tester) async {
+  if (full) {
+    testWidgets('login', (tester) async {
       final state = AppState(secureStorage: const _FakeSecureStorage());
+      addTearDown(state.dispose);
       state.isInitialized = true;
       await tester.pumpWidget(
         MaterialApp(
@@ -181,8 +420,9 @@ void main() {
       await _takeScreenshot(
         binding: binding,
         tester: tester,
-        screenshotName: '5_en-US',
+        screenshotName: 'full-login',
       );
-    }, skip: _skip('LoginScreen'));
-  });
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
 }

@@ -21,18 +21,25 @@ Scrubby is a focused, beautiful Home Assistant companion for robot vacuums—bui
 - Create and manage cleaning schedules
 - Control model-specific settings exposed by Home Assistant
 - Receive Android notifications for supported Dreame cleaning, consumable, information, warning, and error events
+- Get notified when a Scrubby schedule fails with a Home Assistant command error or readiness timeout (requires an administrator token for automation trace access)
 - Connect directly to your Home Assistant server—Scrubby has no cloud service, ads, or analytics
 - Explore the complete interface with demo data before connecting a real home
 
 ## Screenshots
 
 <p align="center">
-  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/1_en-US.png" alt="Scrubby robot vacuum dashboard" style="height: 667px !important;" />
-  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/2_en-US.png" alt="Scrubby vacuum controls" style="height: 667px !important;" />
-  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/3_en-US.png" alt="Scrubby floor map and room controls" style="height: 667px !important;" />
-  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/4_en-US.png" alt="Scrubby cleaning schedules" style="height: 667px !important;" />
-  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/5_en-US.png" alt="Scrubby robot settings" style="height: 667px !important;" />
+  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/1_en-US.png" alt="Robot vacuum dashboard" style="height: 667px !important;" />
+  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/2_en-US.png" alt="Cleaning schedules" style="height: 667px !important;" />
+  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/3_en-US.png" alt="Room selection" style="height: 667px !important;" />
+  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/4_en-US.png" alt="Robot settings" style="height: 667px !important;" />
+  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/5_en-US.png" alt="Editable floor map" style="height: 667px !important;" />
+  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/6_en-US.png" alt="Cleaning history" style="height: 667px !important;" />
+  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/7_en-US.png" alt="Schedule editor" style="height: 667px !important;" />
+  <img src="fastlane/metadata/android/en-US/images/phoneScreenshots/8_en-US.png" alt="Notification history" style="height: 667px !important;" />
 </p>
+
+[Browse all screenshots (phone, tablets and desktop)](https://brandonp2412.github.io/Scrubby/screenshots/)
+
 
 ## Get Scrubby
 

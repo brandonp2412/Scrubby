@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:convert';
 import 'dart:typed_data';
 import 'package:image/image.dart' as img;
 import 'package:path/path.dart' as p;
@@ -46,6 +47,7 @@ const profiles = {
     statusBar: true,
     existingInset: false,
   ),
+  "desktop": Profile(1600, 881, 1, "Desktop", statusBar: false),
 };
 const List<String> storeProfiles = [
   "phoneScreenshots",
@@ -58,10 +60,98 @@ const List<String> storeFiles = [
   "3_en-US.png",
   "4_en-US.png",
   "5_en-US.png",
+  "6_en-US.png",
+  "7_en-US.png",
+  "8_en-US.png",
 ];
-Set<String> expectedNames() => storeFiles.toSet();
-Directory captureDirectory(Directory root, String profile) =>
-    Directory(p.join(root.path, profile));
+const fullScenes = [
+  'home',
+  'schedules',
+  'rooms',
+  'settings',
+  'map-editor',
+  'history',
+  'schedule-create',
+  'notifications',
+  'schedule-edit',
+  'schedule-delete',
+  'room-selection',
+  'suction-picker',
+  'map-rename',
+  'map-split',
+  'map-merge',
+  'vacuum-rename',
+  'settings-search',
+  'settings-search-empty',
+  'settings-carpet-picker',
+  'logout-confirmation',
+  'history-travelled',
+  'history-cleaned',
+  'history-runTime',
+  'vacuum-picker',
+  'home-cleaning',
+  'home-paused',
+  'home-offline',
+  'map-read-only',
+  'notifications-empty',
+  'schedule-time-picker',
+  'schedules-empty',
+  'rooms-cleaning-mode',
+  'rooms-selected-controls',
+  'settings-empty',
+  'login',
+];
+Set<String> expectedNames({bool full = false}) => full
+    ? {for (final scene in fullScenes) 'full-$scene.png'}
+    : storeFiles.toSet();
+Directory captureDirectory(
+  Directory root,
+  String profile, {
+  bool full = false,
+}) => Directory(p.join(root.path, ifFull(full), profile));
+String ifFull(bool full) => full ? 'full' : '';
+
+void buildGallery(
+  Directory captures,
+  Directory destination,
+  List<String> selectedProfiles,
+) {
+  destination.parent.createSync(recursive: true);
+  final staged = destination.parent.createTempSync('.scrubby-gallery-');
+  try {
+    final sections = StringBuffer();
+    for (final name in selectedProfiles) {
+      final profile = profiles[name]!;
+      final target = Directory(p.join(staged.path, name))..createSync();
+      sections.write(
+        '<section><h2>${profile.label}</h2><div class="screens $name">',
+      );
+      for (final scene in fullScenes) {
+        final filename = 'full-$scene.png';
+        final source = File(
+          p.join(captureDirectory(captures, name, full: true).path, filename),
+        );
+        validatePng(source.readAsBytesSync(), profile);
+        source.copySync(p.join(target.path, filename));
+        final title = const HtmlEscape().convert(scene.replaceAll('-', ' '));
+        sections.write(
+          '<a href="$name/$filename"><img loading="lazy" src="$name/$filename" alt="$title"><span>$title</span></a>',
+        );
+      }
+      sections.write('</div></section>');
+    }
+    File(p.join(staged.path, 'index.html')).writeAsStringSync(
+      File('tool/screenshot_gallery.html').readAsStringSync().replaceFirst(
+        '<!-- SCREENSHOTS -->',
+        sections.toString(),
+      ),
+    );
+    if (destination.existsSync()) destination.deleteSync(recursive: true);
+    staged.renameSync(destination.path);
+  } finally {
+    if (staged.existsSync()) staged.deleteSync(recursive: true);
+  }
+}
 
 void validatePng(List<int> bytes, Profile profile) {
   if (bytes.length < 26 ||

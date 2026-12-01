@@ -109,7 +109,7 @@ jobs:
     needs: release-gate
     if: ${{ !cancelled() && (github.event_name != 'schedule' || needs.release-gate.outputs.should_release == 'true') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -130,13 +130,23 @@ jobs:
 
       - name: Capture all screenshot profiles
         run: |
-          dart run tool/capture_screenshots.dart --chrome-binary "$(command -v google-chrome)" --jobs 2 --web build/web --output "$RUNNER_TEMP/flex-screenshots"
+          dart run tool/capture_screenshots.dart --chrome-binary "$(command -v google-chrome)" --jobs 2 --web build/web --output "$RUNNER_TEMP/scrubby-screenshots"
+
+      - name: Capture full screenshot gallery
+        run: |
+          dart run tool/capture_screenshots.dart --chrome-binary "$(command -v google-chrome)" --jobs 2 --full --web build/web --output "$RUNNER_TEMP/scrubby-screenshots" --gallery "$RUNNER_TEMP/scrubby-gallery"
+      - name: Upload full screenshot gallery
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: scrubby-screenshot-gallery
+          path: ${{ runner.temp }}/scrubby-gallery
+          if-no-files-found: error
 
       - name: Upload phoneScreenshots
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: screenshots-phoneScreenshots
-          path: ${{ runner.temp }}/flex-screenshots/phoneScreenshots
+          path: ${{ runner.temp }}/scrubby-screenshots/phoneScreenshots
           if-no-files-found: error
           retention-days: 7
 
@@ -144,7 +154,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: screenshots-sevenInchScreenshots
-          path: ${{ runner.temp }}/flex-screenshots/sevenInchScreenshots
+          path: ${{ runner.temp }}/scrubby-screenshots/sevenInchScreenshots
           if-no-files-found: error
           retention-days: 7
 
@@ -152,7 +162,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: screenshots-tenInchScreenshots
-          path: ${{ runner.temp }}/flex-screenshots/tenInchScreenshots
+          path: ${{ runner.temp }}/scrubby-screenshots/tenInchScreenshots
           if-no-files-found: error
           retention-days: 7
 
@@ -161,7 +171,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: screenshot-failure
-          path: ${{ runner.temp }}/flex-screenshots/**/*-debug.png
+          path: ${{ runner.temp }}/scrubby-screenshots/**/*-debug.png
           if-no-files-found: ignore
           retention-days: 3
 

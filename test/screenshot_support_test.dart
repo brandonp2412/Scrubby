@@ -41,7 +41,9 @@ void main() {
   test('store screenshot contract is nonempty and unique', () {
     for (final name in storeProfiles) {
       expect(profiles[name], isNotNull);
-      expect(expectedNames(), isNotEmpty);
+      expect(expectedNames(), hasLength(8));
+      expect(expectedNames(full: true), hasLength(fullScenes.length));
+      expect(expectedNames(full: true), contains('full-map-editor.png'));
     }
   });
 }

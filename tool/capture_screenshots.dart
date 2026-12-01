@@ -15,17 +15,35 @@ Future<void> main(List<String> arguments) async {
     ..addOption('chromedriver', defaultsTo: 'chromedriver')
     ..addOption('chrome-binary')
     ..addOption('jobs', defaultsTo: '4')
+    ..addFlag('full', negatable: false)
+    ..addFlag('gallery-only', negatable: false)
+    ..addOption('gallery')
     ..addMultiOption('profiles', allowed: profiles.keys);
   final args = parser.parse(arguments);
   final output = Directory(args.option('output')!);
-  const selectedThemes = ['store'];
+  final full = args.flag('full');
+  final selectedThemes = [full ? 'full' : 'store'];
+  if (args.option('gallery') != null && !full) {
+    throw ArgumentError('--gallery requires --full');
+  }
   final selectedProfiles = args.rest.isNotEmpty
       ? args.rest
       : args.multiOption('profiles').isNotEmpty
       ? args.multiOption('profiles')
+      : full
+      ? profiles.keys.toList()
       : storeProfiles;
   if (selectedProfiles.any((name) => !profiles.containsKey(name))) {
     throw ArgumentError('Unknown profile');
+  }
+
+  if (args.flag('gallery-only')) {
+    final gallery = args.option('gallery');
+    if (!full || gallery == null) {
+      throw ArgumentError('--gallery-only requires --full and --gallery');
+    }
+    buildGallery(output, Directory(gallery), selectedProfiles);
+    return;
   }
 
   {
@@ -85,7 +103,7 @@ Future<void> main(List<String> arguments) async {
           while (tasks.isNotEmpty) {
             final (theme, name) = tasks.removeAt(0);
             final profile = profiles[name]!;
-            final expected = expectedNames();
+            final expected = expectedNames(full: full);
             final session = await wd.createDriver(
               uri: uri,
               desired: {
@@ -116,10 +134,14 @@ Future<void> main(List<String> arguments) async {
                 },
               },
             );
-            final target = captureDirectory(staged, name);
+            final target = captureDirectory(staged, name, full: full);
             await target.create(recursive: true);
             try {
-              final url = Uri.http('127.0.0.1:${server.port}', '/');
+              final url = Uri.http(
+                '127.0.0.1:${server.port}',
+                '/',
+                full ? {'gallery': 'full'} : null,
+              );
               final process = await Process.start(
                 Platform.resolvedExecutable,
                 ['test_driver/screenshot_test.dart'],
@@ -217,14 +239,18 @@ Future<void> main(List<String> arguments) async {
 
         await Future.wait(List.generate(jobs, (_) => worker()));
         for (final name in selectedProfiles) {
-          final destination = captureDirectory(output, name);
+          final destination = captureDirectory(output, name, full: full);
           await destination.create(recursive: true);
           for (final file in captureDirectory(
             staged,
             name,
+            full: full,
           ).listSync().whereType<File>()) {
             await file.copy(p.join(destination.path, p.basename(file.path)));
           }
+        }
+        if (args.option('gallery') case final String gallery) {
+          buildGallery(output, Directory(gallery), selectedProfiles);
         }
       } finally {
         await staged.delete(recursive: true);

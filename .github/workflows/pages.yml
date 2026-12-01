@@ -1,0 +1,48 @@
+name: Deploy Scrubby screenshot gallery
+
+on:
+  workflow_dispatch:
+    inputs:
+      gallery_run_id:
+        description: Build and Release run containing the screenshot gallery
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: scrubby-pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Download screenshot gallery
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: scrubby-screenshot-gallery
+          path: site/screenshots
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.gallery_run_id }}
+      - name: Validate gallery
+        run: |
+          test -s site/screenshots/index.html
+          for profile in phoneScreenshots sevenInchScreenshots tenInchScreenshots desktop; do
+            test "$(find "site/screenshots/$profile" -maxdepth 1 -name '*.png' | wc -l)" -ge 35
+          done
+          printf '<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0; url=screenshots/"><a href="screenshots/">Screenshot gallery</a>' > site/index.html
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9
+        with:
+          path: site
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346
+        id: deployment
