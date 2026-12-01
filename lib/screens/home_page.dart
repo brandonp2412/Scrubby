@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart' show setEquals;
@@ -6,9 +7,11 @@ import 'package:flutter/foundation.dart' show setEquals;
 import '../core/app_state.dart';
 import '../core/home_assistant.dart';
 import '../core/map_edit.dart';
+import '../core/map_floor_raster.dart';
 import '../core/room_label_geometry.dart';
 import '../theme.dart';
 import '../widgets/shared.dart';
+import '../widgets/live_map_overlay.dart';
 import 'history_page.dart';
 
 class HomePage extends StatelessWidget {
@@ -24,114 +27,120 @@ class HomePage extends StatelessWidget {
   Widget build(BuildContext context) {
     final vacuum = state.vacuum;
     return PageFrame(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SectionHeader(
-            title: _greeting(),
-            subtitle: vacuum.isCleaning
-                ? '${vacuum.name} is making the floors lovely.'
-                : '${vacuum.name} is ready when you are.',
-          ),
-          const SizedBox(height: 28),
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final wide = constraints.maxWidth > 760;
-              final hero = _ControlHero(
-                state: state,
-                onOpenSettings: onOpenSettings,
-              );
-              final side = _StatusColumn(state: state);
-              return wide
-                  ? Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Expanded(flex: 6, child: hero),
-                        const SizedBox(width: 18),
-                        Expanded(flex: 4, child: side),
-                      ],
-                    )
-                  : Column(children: [hero, const SizedBox(height: 18), side]);
-            },
-          ),
-          const SizedBox(height: 28),
-          _NotificationHistory(state: state),
-          const SizedBox(height: 28),
-          InkWell(
-            onTap: () => _openHistory(context),
-            borderRadius: BorderRadius.circular(12),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 4),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      'Today at a glance',
+      child: RepaintBoundary(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SectionHeader(
+              title: _greeting(),
+              subtitle: vacuum.isCleaning
+                  ? '${vacuum.name} is making the floors lovely.'
+                  : '${vacuum.name} is ready when you are.',
+            ),
+            const SizedBox(height: 28),
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final wide = constraints.maxWidth > 760;
+                final hero = RepaintBoundary(
+                  child: _ControlHero(
+                    state: state,
+                    onOpenSettings: onOpenSettings,
+                  ),
+                );
+                final side = _StatusColumn(state: state);
+                return wide
+                    ? Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Expanded(flex: 6, child: hero),
+                          const SizedBox(width: 18),
+                          Expanded(flex: 4, child: side),
+                        ],
+                      )
+                    : Column(
+                        children: [hero, const SizedBox(height: 18), side],
+                      );
+              },
+            ),
+            const SizedBox(height: 28),
+            _NotificationHistory(state: state),
+            const SizedBox(height: 28),
+            InkWell(
+              onTap: () => _openHistory(context),
+              borderRadius: BorderRadius.circular(12),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'Today at a glance',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.titleLarge,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Text(
+                      'THU, 6 AUG',
                       maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.titleLarge,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: .8,
+                      ),
                     ),
-                  ),
-                  const SizedBox(width: 12),
-                  Text(
-                    'THU, 6 AUG',
-                    maxLines: 1,
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: .8,
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  const Icon(Icons.chevron_right_rounded, size: 20),
-                ],
+                    const SizedBox(width: 6),
+                    const Icon(Icons.chevron_right_rounded, size: 20),
+                  ],
+                ),
               ),
             ),
-          ),
-          const SizedBox(height: 14),
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final itemWidth = constraints.maxWidth > 640
-                  ? (constraints.maxWidth - 24) / 3
-                  : constraints.maxWidth;
-              return Wrap(
-                spacing: 12,
-                runSpacing: 12,
-                children: [
-                  _Metric(
-                    width: itemWidth,
-                    icon: Icons.route_rounded,
-                    value: '1.24 km',
-                    label: 'Travelled',
-                    onTap: () => _openHistory(
-                      context,
-                      initialMetric: HistoryMetric.travelled,
+            const SizedBox(height: 14),
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final itemWidth = constraints.maxWidth > 640
+                    ? (constraints.maxWidth - 24) / 3
+                    : constraints.maxWidth;
+                return Wrap(
+                  spacing: 12,
+                  runSpacing: 12,
+                  children: [
+                    _Metric(
+                      width: itemWidth,
+                      icon: Icons.route_rounded,
+                      value: '1.24 km',
+                      label: 'Travelled',
+                      onTap: () => _openHistory(
+                        context,
+                        initialMetric: HistoryMetric.travelled,
+                      ),
                     ),
-                  ),
-                  _Metric(
-                    width: itemWidth,
-                    icon: Icons.square_foot_rounded,
-                    value: '68 m²',
-                    label: 'Cleaned',
-                    onTap: () => _openHistory(
-                      context,
-                      initialMetric: HistoryMetric.cleaned,
+                    _Metric(
+                      width: itemWidth,
+                      icon: Icons.square_foot_rounded,
+                      value: '68 m²',
+                      label: 'Cleaned',
+                      onTap: () => _openHistory(
+                        context,
+                        initialMetric: HistoryMetric.cleaned,
+                      ),
                     ),
-                  ),
-                  _Metric(
-                    width: itemWidth,
-                    icon: Icons.timer_outlined,
-                    value: '42 min',
-                    label: 'Run time',
-                    onTap: () => _openHistory(
-                      context,
-                      initialMetric: HistoryMetric.runTime,
+                    _Metric(
+                      width: itemWidth,
+                      icon: Icons.timer_outlined,
+                      value: '42 min',
+                      label: 'Run time',
+                      onTap: () => _openHistory(
+                        context,
+                        initialMetric: HistoryMetric.runTime,
+                      ),
                     ),
-                  ),
-                ],
-              );
-            },
-          ),
-        ],
+                  ],
+                );
+              },
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -296,14 +305,6 @@ class _ControlHero extends StatelessWidget {
                         decoration: BoxDecoration(
                           shape: BoxShape.circle,
                           color: vacuum.isCleaning ? coral : mint,
-                          boxShadow: [
-                            BoxShadow(
-                              color: (vacuum.isCleaning ? coral : mint)
-                                  .withValues(alpha: .18),
-                              blurRadius: 0,
-                              spreadRadius: 14,
-                            ),
-                          ],
                         ),
                         child: switch (state.isBusy) {
                           true => const Padding(
@@ -425,8 +426,43 @@ class _HeartbeatState extends State<_Heartbeat>
   }
 
   @override
-  Widget build(BuildContext context) =>
-      ScaleTransition(scale: _pulse, child: widget.child);
+  Widget build(BuildContext context) => Stack(
+    clipBehavior: Clip.none,
+    children: [
+      Positioned.fill(
+        child: IgnorePointer(
+          child: RepaintBoundary(
+            child: CustomPaint(
+              painter: _HeartbeatHalo(_pulse, widget.active ? coral : mint),
+            ),
+          ),
+        ),
+      ),
+      RepaintBoundary(child: widget.child),
+    ],
+  );
+}
+
+/// Only the decorative halo animates, never the control or its semantics.
+class _HeartbeatHalo extends CustomPainter {
+  _HeartbeatHalo(this.pulse, this.color) : super(repaint: pulse);
+
+  final Animation<double> pulse;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final radius = size.shortestSide / 2;
+    canvas.drawCircle(
+      size.center(Offset.zero),
+      (radius + 14) * pulse.value,
+      Paint()..color = color.withValues(alpha: .18),
+    );
+  }
+
+  @override
+  bool shouldRepaint(_HeartbeatHalo oldDelegate) =>
+      oldDelegate.color != color || oldDelegate.pulse != pulse;
 }
 
 class _MiniAction extends StatelessWidget {
@@ -515,7 +551,10 @@ class _StatusColumn extends StatelessWidget {
   Widget build(BuildContext context) {
     return Column(
       children: [
-        SizedBox(height: 320, child: _HomeMapCard(state: state)),
+        SizedBox(
+          height: 320,
+          child: RepaintBoundary(child: _HomeMapCard(state: state)),
+        ),
         const SizedBox(height: 18),
         SurfaceCard(
           padding: EdgeInsets.zero,
@@ -576,9 +615,28 @@ class _HomeMapCard extends StatefulWidget {
 
 class _HomeMapCardState extends State<_HomeMapCard> {
   final _transformation = TransformationController();
+  RoomLabelGeometry? _labelGeometry;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.state.mapUpdates.addListener(_onMapUpdate);
+  }
+
+  @override
+  void didUpdateWidget(covariant _HomeMapCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.state != widget.state) {
+      oldWidget.state.mapUpdates.removeListener(_onMapUpdate);
+      widget.state.mapUpdates.addListener(_onMapUpdate);
+    }
+  }
+
+  void _onMapUpdate() => setState(() {});
 
   @override
   void dispose() {
+    widget.state.mapUpdates.removeListener(_onMapUpdate);
     _transformation.dispose();
     super.dispose();
   }
@@ -693,7 +751,11 @@ class _HomeMapCardState extends State<_HomeMapCard> {
     };
     final Widget? mapView;
     if (data != null) {
-      final painter = _DreameMapPainter(data, positionFresh);
+      final geometry = RoomLabelGeometry(data);
+      final previous = _labelGeometry;
+      if (previous != null) geometry.reuseFrom(previous);
+      _labelGeometry = geometry;
+      final painter = _DreameMapPainter(data);
       mapView = Stack(
         fit: StackFit.expand,
         children: [
@@ -717,12 +779,22 @@ class _HomeMapCardState extends State<_HomeMapCard> {
                   fit: StackFit.expand,
                   children: [
                     RepaintBoundary(
-                      child: CustomPaint(
-                        painter: painter,
+                      child: _RasterMapBackground(
+                        key: ValueKey((vacuum.entityId, vacuum.mapIdentity)),
+                        map: data,
                         size: size,
-                        isComplex: true,
                       ),
                     ),
+                    if (positionFresh)
+                      RepaintBoundary(
+                        child: LiveMapOverlay(
+                          key: ValueKey((vacuum.entityId, vacuum.mapIdentity)),
+                          map: data,
+                          matrix: matrix,
+                          moving:
+                              vacuum.isCleaning || vacuum.state == 'returning',
+                        ),
+                      ),
                     for (final room in data.roomCenters.entries)
                       _roomLabel(
                         room.key,
@@ -860,7 +932,7 @@ class _HomeMapCardState extends State<_HomeMapCard> {
     Offset reportedCenter,
     Size size,
   ) {
-    final geometry = RoomLabelGeometry(data);
+    final geometry = _labelGeometry ?? RoomLabelGeometry(data);
     // The matrix leaves Z unscaled; measure the actual XY scale instead.
     final xyScale =
         (MatrixUtils.transformPoint(matrix, const Offset(1, 0)) -
@@ -951,11 +1023,95 @@ class _HomeMapCardState extends State<_HomeMapCard> {
   }
 }
 
-class _DreameMapPainter extends CustomPainter {
-  const _DreameMapPainter(this.map, this.positionFresh);
+class _RasterMapBackground extends StatefulWidget {
+  const _RasterMapBackground({
+    super.key,
+    required this.map,
+    required this.size,
+  });
 
   final DreameMapData map;
-  final bool positionFresh;
+  final Size size;
+
+  @override
+  State<_RasterMapBackground> createState() => _RasterMapBackgroundState();
+}
+
+class _RasterMapBackgroundState extends State<_RasterMapBackground> {
+  ui.Image? _image;
+  DreameMapData? _imageMap;
+  DreameMapData? _requestedMap;
+  bool _loading = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _requestRaster();
+  }
+
+  @override
+  void didUpdateWidget(covariant _RasterMapBackground oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.map.sameFloorRaster(oldWidget.map)) _requestRaster();
+  }
+
+  void _requestRaster() {
+    _requestedMap = widget.map;
+    if (!_loading) _loadRaster();
+  }
+
+  Future<void> _loadRaster() async {
+    final map = _requestedMap!;
+    _loading = true;
+    try {
+      final image = await MapFloorRaster.fromMap(map).decode();
+      if (!mounted) {
+        image.dispose();
+        return;
+      }
+      final old = _image;
+      setState(() {
+        _image = image;
+        _imageMap = map;
+      });
+      if (old != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => old.dispose());
+      }
+    } catch (_) {
+      // The original vector painter is still available if decoding fails.
+    } finally {
+      _loading = false;
+      if (mounted && !_requestedMap!.sameFloorRaster(map)) {
+        _loadRaster();
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _image?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final map = widget.map;
+    // Only reuse a raster in the same coordinate system. A new floor or
+    // changed origin is drawn immediately by the vector fallback.
+    final compatible = _imageMap?.sameRasterCoordinates(map) ?? false;
+    return CustomPaint(
+      painter: _DreameMapPainter(map, raster: compatible ? _image : null),
+      size: widget.size,
+      isComplex: !compatible,
+    );
+  }
+}
+
+class _DreameMapPainter extends CustomPainter {
+  const _DreameMapPainter(this.map, {this.raster});
+
+  final DreameMapData map;
+  final ui.Image? raster;
 
   Matrix4 transform(Size size) {
     final bounds = map.bounds;
@@ -979,36 +1135,30 @@ class _DreameMapPainter extends CustomPainter {
     final paint = Paint();
     canvas.save();
     canvas.transform(matrix.storage);
-    const palette = [
-      Color(0xffa5c5ec),
-      Color(0xffa9d3bc),
-      Color(0xffeacb8c),
-      Color(0xffc5b7e4),
-      Color(0xffe6b4ac),
-      Color(0xff88cfd0),
-    ];
-    for (final entry in map.layers.entries) {
-      final type = entry.key;
-      paint.color = switch (type) {
-        255 || 251 => const Color(0xff344557),
-        252 => const Color(0xff718294),
-        >= 200 => const Color(0xffc4d5df),
-        _ => palette[(type % 100) % palette.length],
-      };
-      final runs = entry.value;
-      final layer = Path();
-      for (var i = 0; i < runs.length; i += 3) {
-        layer.addRect(
-          Rect.fromLTWH(
-            runs[i].toDouble(),
-            runs[i + 1].toDouble(),
-            runs[i + 2].toDouble(),
-            1,
-          ),
-        );
+    if (raster != null) {
+      canvas.drawImage(
+        raster!,
+        map.bounds.topLeft,
+        Paint()..filterQuality = FilterQuality.none,
+      );
+    } else {
+      for (final entry in map.layers.entries) {
+        paint.color = mapLayerColor(entry.key);
+        final runs = entry.value;
+        final layer = Path();
+        for (var i = 0; i < runs.length; i += 3) {
+          layer.addRect(
+            Rect.fromLTWH(
+              runs[i].toDouble(),
+              runs[i + 1].toDouble(),
+              runs[i + 2].toDouble(),
+              1,
+            ),
+          );
+        }
+        paint.isAntiAlias = false;
+        canvas.drawPath(layer, paint);
       }
-      paint.isAntiAlias = false;
-      canvas.drawPath(layer, paint);
     }
     canvas.restore();
 
@@ -1061,13 +1211,6 @@ class _DreameMapPainter extends CustomPainter {
       canvas.drawPath(polyline(wall, 0, 4), paint);
     }
 
-    if (positionFresh) {
-      paint.color = const Color(0xff376c88);
-      for (final trail in map.rows('path')) {
-        canvas.drawPath(polyline(trail, 1, trail.length), paint);
-      }
-    }
-
     void drawPosition(String key, Color color, double radius) {
       final point = map.position(key);
       if (point == null) return;
@@ -1081,14 +1224,12 @@ class _DreameMapPainter extends CustomPainter {
     }
 
     drawPosition('charger_position', const Color(0xff254a61), 3.5);
-    if (positionFresh) {
-      drawPosition('robot_position', const Color(0xff147765), 4.5);
-    }
   }
 
   @override
   bool shouldRepaint(_DreameMapPainter oldDelegate) =>
-      oldDelegate.map != map || oldDelegate.positionFresh != positionFresh;
+      oldDelegate.raster != raster ||
+      !map.samePaintGeometry(oldDelegate.map, compareLayers: raster == null);
 }
 
 class _FullScreenMap extends StatelessWidget {
@@ -1290,7 +1431,7 @@ class _MapEditorState extends State<_MapEditor> {
         first == null ? 'Tap the first room' : 'Tap an adjoining room',
       MapEditKind.rename => 'Tap a room to rename',
     };
-    final painter = _DreameMapPainter(_map, false);
+    final painter = _DreameMapPainter(_map);
     return PopScope(
       canPop: !saving,
       child: Scaffold(

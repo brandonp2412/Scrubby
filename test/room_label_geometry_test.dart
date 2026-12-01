@@ -52,6 +52,22 @@ void main() {
     expect(identical(first, RoomLabelGeometry(other)), isFalse);
   });
 
+  test(
+    'live frames reuse unchanged room placements but invalidate edited rooms',
+    () {
+      const footprint = Size(2, 1);
+      final first = RoomLabelGeometry(mapOf(['111222', '111222']));
+      final old = first.bestRect('1', footprint);
+      final unchanged = RoomLabelGeometry(mapOf(['111222', '111222']));
+      unchanged.reuseFrom(first);
+      expect(identical(unchanged.bestRect('1', footprint), old), isTrue);
+      final edited = RoomLabelGeometry(mapOf(['112222', '112222']));
+      edited.reuseFrom(unchanged);
+      expect(edited.bestRect('1', footprint), const Rect.fromLTWH(0, 0, 2, 2));
+      expect(edited.bestRect('1', footprint), isNot(old));
+    },
+  );
+
   test('concave room avoids reported centre and adjacent room', () {
     final map = mapOf(['222211', '222211', '111111', '111111', '111111']);
     final rect = RoomLabelGeometry(map).bestRect('1', const Size(5, 2))!;

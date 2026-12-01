@@ -2,6 +2,8 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart' show listEquals;
+
 import 'home_assistant.dart';
 
 /// Finds an interior rectangle using the actual room raster, not the
@@ -14,12 +16,41 @@ class RoomLabelGeometry {
 
   final DreameMapData map;
   final _rooms = <String, List<Rect>>{};
+  final _roomRuns = <String, List<int>>{};
+  final _placements = <String, Map<Size, Rect?>>{};
+
+  List<int> _runs(String id) => _roomRuns.putIfAbsent(
+    id,
+    () => [
+      for (final entry in map.layers.entries)
+        if (entry.key < 200 && (entry.key % 100).toString() == id)
+          ...entry.value,
+    ],
+  );
+
+  /// A changing robot/path does not invalidate unchanged room rasters.
+  void reuseFrom(RoomLabelGeometry previous) {
+    if (identical(this, previous) || map.floorId != previous.map.floorId) {
+      return;
+    }
+    for (final entry in previous._rooms.entries) {
+      final id = entry.key;
+      if (!listEquals(_runs(id), previous._runs(id))) continue;
+      _rooms[id] = entry.value;
+      final centroid = previous._centroids[id];
+      if (centroid != null) _centroids[id] = centroid;
+      final placements = previous._placements[id];
+      if (placements != null) _placements[id] = placements;
+    }
+  }
 
   /// The rectangle that accommodates the largest copy of [footprint], with
   /// ties resolved by interior area, then towards the occupied-cell centroid. Coordinates are in
   /// map cells; callers swap the footprint axes for quarter-turn rotations.
   Rect? bestRect(String id, Size footprint) {
     if (footprint.isEmpty) return null;
+    final placements = _placements.putIfAbsent(id, () => {});
+    if (placements.containsKey(footprint)) return placements[footprint];
     final rectangles = _rooms.putIfAbsent(id, () => _rectangles(id));
     Rect? best;
     var bestScale = -1.0;
@@ -43,17 +74,15 @@ class RoomLabelGeometry {
         bestArea = area;
       }
     }
+    if (placements.length >= 8) placements.clear();
+    placements[footprint] = best;
     return best;
   }
 
   final _centroids = <String, Offset>{};
 
   List<Rect> _rectangles(String id) {
-    final runs = [
-      for (final entry in map.layers.entries)
-        if (entry.key < 200 && (entry.key % 100).toString() == id)
-          ...entry.value,
-    ];
+    final runs = _runs(id);
     if (runs.isEmpty) return [];
     var left = runs[0], right = left + runs[2];
     var bottom = runs[1], top = bottom + 1;

@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -8,6 +9,32 @@ import 'package:http/testing.dart';
 import 'package:scrubby/core/home_assistant.dart';
 
 void main() {
+  test('live map changes do not invalidate unrelated vacuum controls', () {
+    const first = VacuumEntity(
+      entityId: 'vacuum.test',
+      name: 'Test',
+      state: 'cleaning',
+      battery: 80,
+      fanSpeed: 'Turbo',
+      fanSpeeds: ['Turbo'],
+    );
+    final mapFrame = VacuumEntity(
+      entityId: first.entityId,
+      name: first.name,
+      state: first.state,
+      battery: first.battery,
+      fanSpeed: first.fanSpeed,
+      fanSpeeds: ['Turbo'],
+      mapImage: Uint8List.fromList([1, 2, 3]),
+      mapIdentity: 'floor',
+      mapPositionFresh: true,
+      mapLoading: true,
+    );
+    expect(first.sameControls(mapFrame), isTrue);
+    expect(first.sameControls(mapFrame.copyWith(battery: 79)), isFalse);
+    expect(first.sameControls(mapFrame.copyWith(state: 'paused')), isFalse);
+  });
+
   test(
     'rapid camera events cannot defer the first map or overlap downloads',
     () async {

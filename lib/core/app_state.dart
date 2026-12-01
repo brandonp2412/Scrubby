@@ -180,6 +180,13 @@ class AppState extends ChangeNotifier {
   static const _mapCacheKey = 'vacuum_map_cache';
   Future<void> _mapCacheWrite = Future<void>.value();
   String? _lastMapCache;
+  final _mapRevision = ValueNotifier<int>(0);
+  Listenable get mapUpdates => _mapRevision;
+  final _encodedMapFrames = Expando<String>();
+  Map<String, Map<String, Uint8List>>? _lastCacheFrames;
+  List<(String, String, String?)>? _lastCacheRobots;
+  String? _lastCacheHome;
+  String? _lastCacheUrl;
   Timer? _restoreRetry;
   int _restoreGeneration = 0;
   bool _disposed = false;
@@ -440,15 +447,34 @@ class AppState extends ChangeNotifier {
 
   void _applyVacuumUpdate(List<VacuumEntity> updated) {
     if (updated.isEmpty) return;
-    final selectedId = vacuums.isEmpty ? null : vacuum.entityId;
-    vacuums = updated.map(_withDisplayName).toList(growable: false);
-    final client = _client;
-    if (client != null) _saveMapCache(client.baseUrl, vacuums);
+    final previous = vacuums;
+    final selectedId = previous.isEmpty ? null : vacuum.entityId;
+    final next = updated.map(_withDisplayName).toList(growable: false);
+    final controlsChanged =
+        previous.length != next.length ||
+        !List.generate(
+          next.length,
+          (i) => i,
+        ).every((i) => previous[i].sameControls(next[i]));
     final matchingIndex = selectedId == null
         ? -1
-        : vacuums.indexWhere((item) => item.entityId == selectedId);
+        : next.indexWhere((item) => item.entityId == selectedId);
     selectedVacuum = matchingIndex >= 0 ? matchingIndex : 0;
-    notifyListeners();
+    vacuums = next;
+    final client = _client;
+    if (client != null) _saveMapCache(client.baseUrl, vacuums);
+    if (controlsChanged) {
+      notifyListeners();
+    } else {
+      final old = previous[selectedVacuum];
+      final current = next[selectedVacuum];
+      if (!identical(old.mapImage, current.mapImage) ||
+          old.mapIdentity != current.mapIdentity ||
+          old.mapPositionFresh != current.mapPositionFresh ||
+          (current.mapImage == null && old.mapLoading != current.mapLoading)) {
+        _mapRevision.value++;
+      }
+    }
   }
 
   String _cachedHomeName(String? raw) {
@@ -548,6 +574,33 @@ class AppState extends ChangeNotifier {
   void _saveMapCache(String url, List<VacuumEntity> entities) {
     final frames = _client?.cachedMapFrames;
     if (frames == null || frames.isEmpty) return;
+    final robots = [
+      for (final entity in entities)
+        (entity.entityId, entity.name, entity.mapIdentity),
+    ];
+    final oldFrames = _lastCacheFrames;
+    if (_lastMapCache != null &&
+        _lastCacheUrl == url &&
+        _lastCacheHome == homeName &&
+        listEquals(_lastCacheRobots, robots) &&
+        oldFrames != null &&
+        oldFrames.length == frames.length &&
+        frames.entries.every((robot) {
+          final old = oldFrames[robot.key];
+          return old != null &&
+              old.length == robot.value.length &&
+              robot.value.entries.every(
+                (frame) => identical(old[frame.key], frame.value),
+              );
+        })) {
+      return;
+    }
+    _lastCacheFrames = {
+      for (final robot in frames.entries) robot.key: Map.of(robot.value),
+    };
+    _lastCacheRobots = robots;
+    _lastCacheHome = homeName;
+    _lastCacheUrl = url;
     final encoded = jsonEncode({
       'version': 3,
       'url': url,
@@ -564,7 +617,9 @@ class AppState extends ChangeNotifier {
         for (final robot in frames.entries)
           robot.key: {
             for (final frame in robot.value.entries)
-              frame.key: base64Encode(frame.value),
+              frame.key: _encodedMapFrames[frame.value] ??= base64Encode(
+                frame.value,
+              ),
           },
       },
     });
@@ -1483,6 +1538,10 @@ class AppState extends ChangeNotifier {
     await _mapCacheWrite;
     await _secureStorage.delete(key: _mapCacheKey);
     _lastMapCache = null;
+    _lastCacheFrames = null;
+    _lastCacheRobots = null;
+    _lastCacheHome = null;
+    _lastCacheUrl = null;
     vacuums = [];
     selectedVacuum = 0;
     _mapRoomLabels.clear();
@@ -1584,6 +1643,7 @@ class AppState extends ChangeNotifier {
     _notificationSubscription?.cancel();
     _connectionSubscription?.cancel();
     _client?.close();
+    _mapRevision.dispose();
     super.dispose();
   }
 }

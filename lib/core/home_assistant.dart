@@ -109,6 +109,47 @@ class DreameMapData {
     ];
   }
 
+  bool sameRasterCoordinates(DreameMapData other) =>
+      floorId == other.floorId &&
+      bounds == other.bounds &&
+      grid == other.grid &&
+      rotation == other.rotation &&
+      point(const [0, 0]) == other.point(const [0, 0]);
+
+  bool sameFloorRaster(DreameMapData other) {
+    if (identical(this, other)) return true;
+    if (!sameRasterCoordinates(other) || layers.length != other.layers.length) {
+      return false;
+    }
+    final previous = other.layers.entries.iterator;
+    for (final entry in layers.entries) {
+      previous.moveNext();
+      if (entry.key != previous.current.key ||
+          !listEquals(entry.value, previous.current.value)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool samePaintGeometry(DreameMapData other, {required bool compareLayers}) {
+    if (identical(this, other)) return true;
+    if (!sameRasterCoordinates(other) ||
+        (compareLayers && !sameFloorRaster(other)) ||
+        position('charger_position') != other.position('charger_position')) {
+      return false;
+    }
+    for (final key in ['no_go', 'no_mop', 'virtual_walls']) {
+      final a = rows(key).iterator;
+      final b = other.rows(key).iterator;
+      while (a.moveNext()) {
+        if (!b.moveNext() || !listEquals(a.current, b.current)) return false;
+      }
+      if (b.moveNext()) return false;
+    }
+    return true;
+  }
+
   bool sameRoomGeometry(DreameMapData other) {
     if (floorId != other.floorId ||
         grid != other.grid ||
@@ -248,6 +289,18 @@ class VacuumEntity {
   bool get isPaused => state == 'paused';
   bool get isDocked => state == 'docked' || state == 'idle';
   bool get supportsAreaCleaning => supportedFeatures & 16384 != 0;
+
+  /// Map frames and refresh bookkeeping do not affect dashboard controls.
+  bool sameControls(VacuumEntity other) =>
+      entityId == other.entityId &&
+      name == other.name &&
+      state == other.state &&
+      battery == other.battery &&
+      fanSpeed == other.fanSpeed &&
+      listEquals(fanSpeeds, other.fanSpeeds) &&
+      supportedFeatures == other.supportedFeatures &&
+      manufacturer == other.manufacturer &&
+      model == other.model;
 
   VacuumEntity copyWith({
     String? name,
@@ -707,6 +760,7 @@ class HomeAssistantClient {
     Map<String, Map<String, Uint8List>> cachedMapFrames = const {},
     Map<String, String> cachedMapIdentities = const {},
     this.mapCatchupInterval = const Duration(seconds: 3),
+    this.activeMapInterval = const Duration(seconds: 1),
     this.mapCatchupAttempts = 8,
     this.scheduleCheckInterval = const Duration(seconds: 30),
     this.heartbeatInterval = const Duration(minutes: 2),
@@ -722,6 +776,7 @@ class HomeAssistantClient {
     ],
   }) : assert(reconnectDelays.isNotEmpty),
        assert(mapCatchupInterval > Duration.zero),
+       assert(activeMapInterval > Duration.zero),
        assert(mapCatchupAttempts >= 0),
        assert(scheduleCheckInterval > Duration.zero),
        baseUrl = url.trim().replaceFirst(RegExp(r'/$'), ''),
@@ -743,6 +798,7 @@ class HomeAssistantClient {
   final String token;
   final bool notificationOnly;
   final Duration mapCatchupInterval;
+  final Duration activeMapInterval;
   final int mapCatchupAttempts;
   final Duration scheduleCheckInterval;
   final DateTime _scheduleMonitoringSince = DateTime.now().toUtc();
@@ -1437,22 +1493,43 @@ class HomeAssistantClient {
     _scheduleAllMapRefreshes();
     _mapCatchupTimer?.cancel();
     if (mapCatchupAttempts == 0) return;
-    _mapCatchupTimer = Timer.periodic(mapCatchupInterval, (timer) {
+    bool moving(Map<String, dynamic> state) =>
+        state['state'] == 'cleaning' || state['state'] == 'returning';
+    bool supportsGeometry(Map<String, dynamic> state) {
+      if (DreameMapData.fromBytes(_mapImages[state['entity_id']]) != null) {
+        return true;
+      }
+      final camera = _findMapEntity(state, _states.values.toList());
+      final attributes = camera?['attributes'] as Map?;
+      return attributes?.containsKey('calibration_points') == true &&
+          attributes?.containsKey('frame_id') == true;
+    }
+
+    final fast = _states.values.any(
+      (state) =>
+          (state['entity_id'] as String? ?? '').startsWith('vacuum.') &&
+          moving(state) &&
+          supportsGeometry(state),
+    );
+    final interval = fast ? activeMapInterval : mapCatchupInterval;
+    final catchupDuration = mapCatchupInterval * mapCatchupAttempts;
+    _mapCatchupTimer = Timer.periodic(interval, (timer) {
       if (_closed || _suspended) {
         timer.cancel();
         return;
       }
-      final isCleaning = _states.values.any(
+      final isMoving = _states.values.any(
         (state) =>
             (state['entity_id'] as String? ?? '').startsWith('vacuum.') &&
-            state['state'] == 'cleaning',
+            moving(state),
       );
-      // Camera events are not guaranteed for every new Dreame frame, so
-      // continue polling during cleaning without overlapping downloads.
-      if (timer.tick <= mapCatchupAttempts || isCleaning) {
+      // WebSocket camera events trigger immediate fetches, but Dreame may not
+      // publish every geometry frame as a state change. Poll only as a fallback.
+      final withinCatchup = interval * timer.tick <= catchupDuration;
+      if (withinCatchup || isMoving) {
         _scheduleAllMapRefreshes();
       }
-      if (timer.tick >= mapCatchupAttempts && !isCleaning) timer.cancel();
+      if (!withinCatchup && !isMoving) timer.cancel();
     });
   }
 
