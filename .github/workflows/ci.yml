@@ -105,6 +105,18 @@ jobs:
       - run: flutter build web --release
       - run: flutter build appbundle --release
 
+  publish-gallery:
+    needs: [quality-checks, generate-screenshots]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      actions: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/pages.yml
+    with:
+      gallery_run_id: ${{ format('{0}', github.run_id) }}
+
   generate-screenshots:
     needs: release-gate
     if: ${{ !cancelled() && (github.event_name != 'schedule' || needs.release-gate.outputs.should_release == 'true') }}
@@ -253,11 +265,11 @@ jobs:
           CURRENT_MSIX=$(grep 'msix_version:' pubspec.yaml | sed 's/.*msix_version: *//')
 
           IFS='.' read -ra V <<< "$CURRENT_VERSION"
-          NEW_VERSION="${V[0]}.${V[1]}.$((${V[2]} + 1))"
+          NEW_VERSION="${V[0]}.${V[1]}.$((V[2] + 1))"
           NEW_BUILD=$((CURRENT_BUILD + 1))
 
           IFS='.' read -ra M <<< "$CURRENT_MSIX"
-          NEW_MSIX="${M[0]}.${M[1]}.$((${M[2]} + 1)).${M[3]}"
+          NEW_MSIX="${M[0]}.${M[1]}.$((M[2] + 1)).${M[3]}"
 
           echo "version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
           echo "build_number=$NEW_BUILD" >> "$GITHUB_OUTPUT"
