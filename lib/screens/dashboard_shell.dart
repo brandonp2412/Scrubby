@@ -220,11 +220,11 @@ class _TopBar extends StatelessWidget {
                   ),
                 ),
                 Text(
-                  state.isDemo
-                      ? 'Demo home'
-                      : state.isOffline
-                      ? 'Home Assistant offline'
-                      : 'Home Assistant connected',
+                  switch ((state.isDemo, state.isOffline)) {
+                    (true, _) => 'Demo home',
+                    (_, true) => 'Home Assistant offline',
+                    _ => 'Home Assistant connected',
+                  },
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: Theme.of(context).textTheme.bodySmall,

@@ -83,13 +83,13 @@ void main() {
         request.response.headers.contentType = ContentType('image', 'png');
         // A distinct valid frame (PNG decoders allow trailing bytes) proves
         // the fresh response replaces the cached bytes after the wait.
-        request.response.add(
-          floor == 2
-              ? [...png, 0, 2]
-              : slow
-              ? [...png, 0]
-              : png,
-        );
+        if (floor == 2) {
+          request.response.add([...png, 0, 2]);
+        } else if (slow) {
+          request.response.add([...png, 0]);
+        } else {
+          request.response.add(png);
+        }
         await request.response.close();
       } else {
         request.response.write('[]');

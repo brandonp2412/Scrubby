@@ -905,11 +905,14 @@ class _HomeMapCardState extends State<_HomeMapCard> {
     );
     if (widget.fullScreen) return SafeArea(top: false, child: card);
     final editable = data != null && data.floorId != null;
-    VoidCallback? open = widget.state.isBusy
-        ? null
-        : editable
-        ? () => _openMapEditor(data, vacuum.entityId)
-        : (mapView == null ? null : _openFullScreen);
+    VoidCallback? open;
+    if (!widget.state.isBusy) {
+      if (editable) {
+        open = () => _openMapEditor(data, vacuum.entityId);
+      } else if (mapView != null) {
+        open = _openFullScreen;
+      }
+    }
     return Semantics(
       button: open != null,
       label: editable ? 'Edit map' : 'Open map full screen',
@@ -1494,18 +1497,20 @@ class _MapEditorState extends State<_MapEditor> {
                                 ? (event) {
                                     final origin =
                                         _pendingDown ?? event.localPosition;
-                                    final a = start == null
-                                        ? null
-                                        : MatrixUtils.transformPoint(
-                                            matrix,
-                                            start!,
-                                          );
-                                    final b = end == null
-                                        ? null
-                                        : MatrixUtils.transformPoint(
-                                            matrix,
-                                            end!,
-                                          );
+                                    Offset? a;
+                                    Offset? b;
+                                    if (start case final startPoint?) {
+                                      a = MatrixUtils.transformPoint(
+                                        matrix,
+                                        startPoint,
+                                      );
+                                    }
+                                    if (end case final endPoint?) {
+                                      b = MatrixUtils.transformPoint(
+                                        matrix,
+                                        endPoint,
+                                      );
+                                    }
                                     final drag = SplitDrag.begin(origin, a, b);
                                     setState(() {
                                       _drag = drag;
@@ -1654,11 +1659,10 @@ class _MapEditorState extends State<_MapEditor> {
                         Expanded(
                           child: FilledButton(
                             key: const ValueKey('apply-map-edit'),
-                            onPressed: saving
+                            onPressed:
+                                saving || operation == null || invalid != null
                                 ? null
-                                : (operation == null || invalid != null
-                                      ? null
-                                      : () => apply(operation)),
+                                : () => apply(operation),
                             child: Text(
                               saving
                                   ? 'Saving…'

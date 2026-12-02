@@ -26,13 +26,14 @@ Future<void> main(List<String> arguments) async {
   if (args.option('gallery') != null && !full) {
     throw ArgumentError('--gallery requires --full');
   }
-  final selectedProfiles = args.rest.isNotEmpty
-      ? args.rest
-      : args.multiOption('profiles').isNotEmpty
-      ? args.multiOption('profiles')
-      : full
-      ? profiles.keys.toList()
-      : storeProfiles;
+  final List<String> selectedProfiles;
+  if (args.rest.isNotEmpty) {
+    selectedProfiles = args.rest;
+  } else if (args.multiOption('profiles').isNotEmpty) {
+    selectedProfiles = args.multiOption('profiles');
+  } else {
+    selectedProfiles = full ? profiles.keys.toList() : storeProfiles;
+  }
   if (selectedProfiles.any((name) => !profiles.containsKey(name))) {
     throw ArgumentError('Unknown profile');
   }
