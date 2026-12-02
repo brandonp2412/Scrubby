@@ -3,9 +3,9 @@
 
 # Scrubby
 
-**Your robot vacuum, without the smart-home clutter.**
+An app for controlling your robot vacuum through Home Assistant.
 
-Scrubby is a focused, beautiful Home Assistant companion for robot vacuums—built for quick cleaning controls, live status, rooms, maps, schedules, and robot settings.
+Scrubby connects directly to your Home Assistant server. There are no ads, analytics or cloud services.
 
 <p>
   <a href="https://github.com/brandonp2412/Scrubby/releases/latest"><img src="https://img.shields.io/github/v/release/brandonp2412/Scrubby?style=for-the-badge&logo=github&label=GitHub%20Release" alt="Latest GitHub release" /></a>
@@ -13,17 +13,15 @@ Scrubby is a focused, beautiful Home Assistant companion for robot vacuums—bui
 </p>
 </div>
 
-## Clean without the clutter
+## Features
 
-- Start, pause, return to base, and locate compatible robot vacuums
-- See live cleaning state, battery level, fan speed, and compatible floor maps
-- Label rooms and launch supported room-cleaning actions
-- Create and manage cleaning schedules
-- Control model-specific settings exposed by Home Assistant
-- Receive Android notifications for supported Dreame cleaning, consumable, information, warning, and error events
-- Get notified when a Scrubby schedule fails with a Home Assistant command error or readiness timeout (requires an administrator token for automation trace access)
-- Connect directly to your Home Assistant server—Scrubby has no cloud service, ads, or analytics
-- Explore the complete interface with demo data before connecting a real home
+- Start, pause, dock and locate your vacuum.
+- View live cleaning progress, maps, battery level and fan speed.
+- Name rooms and clean them individually.
+- Create and manage cleaning schedules.
+- Change vacuum-specific settings available through Home Assistant.
+- Receive Dreame notifications on Android, including cleaning updates, maintenance reminders and errors.
+- Receive notifications when scheduled cleans fail (requires an administrator token).
 
 ## Screenshots
 
@@ -41,27 +39,27 @@ Scrubby is a focused, beautiful Home Assistant companion for robot vacuums—bui
 [Browse all screenshots (phone, tablets and desktop)](https://brandonp2412.github.io/Scrubby/screenshots/)
 
 
-## Get Scrubby
+## Installation
 
-Scrubby is released and tested for **Android, Linux, Windows, and the web**. Apple platforms are not currently supported.
+Available for Android, Linux, Windows and the web. Apple platforms are not currently supported.
 
-Download packaged builds from the [latest GitHub release](https://github.com/brandonp2412/Scrubby/releases/latest), or build from source:
+[Download the latest release](https://github.com/brandonp2412/Scrubby/releases/latest) or build from source:
 
 ```sh
 flutter pub get
 flutter run
 ```
 
-Choose **Explore with demo home** to try Scrubby without a server. To connect a real installation, enter your Home Assistant URL and a long-lived access token created at **Home Assistant → Profile → Security → Long-lived access tokens**.
+Enter your Home Assistant URL and a long-lived access token, which you can create under Profile → Security.
 
-## Privacy, security, and support
+Select **Explore with demo home** to try the app without connecting a server.
 
-Scrubby connects directly to the Home Assistant server you choose. See [PRIVACY.md](PRIVACY.md) for data handling and [SECURITY.md](SECURITY.md) for vulnerability reporting.
+## Contributing
 
-Use the [issue tracker](https://github.com/brandonp2412/Scrubby/issues) for reproducible bugs and feature requests. Do not include Home Assistant URLs, access tokens, maps, or other private household data in reports.
+Report bugs or request features on [GitHub](https://github.com/brandonp2412/Scrubby/issues). Remove access tokens, server URLs, maps and other private household data from reports.
 
-Scrubby is maintained by its contributors. Contributions are welcome under the [MIT License](LICENSE).
+See [PRIVACY.md](PRIVACY.md) and [SECURITY.md](SECURITY.md) for privacy and vulnerability reporting.
 
-## Trademarks and affiliation
+Licensed under the [MIT License](LICENSE).
 
-Scrubby is an independent project and is not affiliated with, endorsed by, or sponsored by Home Assistant or Dreame. Home Assistant and Dreame are trademarks of their respective owners.
+Scrubby is independent of Home Assistant and Dreame. Both names are trademarks of their respective owners.
