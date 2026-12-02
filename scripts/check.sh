@@ -13,7 +13,7 @@ dart format --output=none --set-exit-if-changed lib test integration_test patrol
 
 echo "== analyzing =="
 flutter analyze
-dart run custom_lint
+dart run dart_code_linter:metrics analyze --fatal-style lib test integration_test patrol_test tool
 
 echo "== testing =="
 flutter test
