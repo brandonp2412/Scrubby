@@ -8,6 +8,10 @@ An app for controlling your robot vacuum through Home Assistant.
 Scrubby connects directly to your Home Assistant server. There are no ads, analytics or cloud services.
 
 <p>
+  <a href="https://f-droid.org/packages/app.scrubby.scrubby"><img src="docs/get-it-on-fdroid.png" alt="Get it on F-Droid" style="height: 80px !important" /></a>
+</p>
+
+<p>
   <a href="https://github.com/brandonp2412/Scrubby/releases/latest"><img src="https://img.shields.io/github/v/release/brandonp2412/Scrubby?style=for-the-badge&logo=github&label=GitHub%20Release" alt="Latest GitHub release" /></a>
   <a href="https://github.com/brandonp2412/Scrubby/blob/main/LICENSE"><img src="https://img.shields.io/github/license/brandonp2412/Scrubby?style=for-the-badge" alt="MIT license" /></a>
 </p>
