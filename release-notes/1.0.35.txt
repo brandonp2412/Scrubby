@@ -1,0 +1,1 @@
+Android: background notifications now recover after the system closes Scrubby, and keep retrying if Home Assistant is temporarily unreachable.

@@ -130,6 +130,30 @@ Future<void> stopBackgroundNotificationService() async {
   }
 }
 
+/// Keeps trying while Home Assistant is unreachable, which is likely when
+/// Android restarts the service in the background. Stopping the service instead
+/// would disable monitoring until the app is opened again. Returns false if the
+/// service is stopped first.
+@visibleForTesting
+Future<bool> connectUntilReachable(
+  Future<void> Function() connect, {
+  required bool Function() isStopping,
+  Duration retryDelay = const Duration(minutes: 1),
+}) async {
+  while (!isStopping()) {
+    try {
+      await connect();
+      return true;
+    } on HomeAssistantAuthenticationException {
+      rethrow;
+    } catch (error) {
+      talker.warning('Home Assistant unreachable; will retry: $error');
+      await Future<void>.delayed(retryDelay);
+    }
+  }
+  return false;
+}
+
 /// Entry point for the Android foreground-service isolate. It reads the same
 /// securely stored credentials as the UI isolate and owns a second HA socket
 /// only while the app is backgrounded.
@@ -177,7 +201,11 @@ Future<void> _backgroundServiceEntrypoint(ServiceInstance service) async {
           )
         : <String, String>{};
     client = HomeAssistantClient(url, token, notificationOnly: true);
-    await client.connect();
+    final connected = await connectUntilReachable(
+      client.connect,
+      isStopping: () => stopping,
+    );
+    if (!connected) return;
     talker.info(
       'Background service connected; monitoring Dreame notification events',
     );
