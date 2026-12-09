@@ -1,3 +1,1 @@
-• Speed up Scrubby startup by deferring optional Home Assistant data
-• fix: keep Dreame live map refreshed during cleaning
-• fix: prevent Scrubby live map refresh starvation
+Android: background notifications now recover after the system closes Scrubby, and keep retrying if Home Assistant is temporarily unreachable.
