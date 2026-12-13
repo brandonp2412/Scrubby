@@ -53,7 +53,12 @@ class _SettingsPageState extends State<SettingsPage> {
     ].whereType<String>().where((value) => value.trim().isNotEmpty).join(' ');
     final groups = <String, List<VacuumSetting>>{};
     final unavailableSettings = <VacuumSetting>[];
+    final resets = <VacuumSetting>[];
     for (final setting in state.vacuumSettings) {
+      if (setting.isConsumableReset && setting.available) {
+        resets.add(setting);
+        continue;
+      }
       if (!_matchesSearch(setting)) continue;
       if (!setting.available) {
         unavailableSettings.add(setting);
@@ -91,6 +96,10 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
           ),
           const SizedBox(height: 24),
+          if (resets.isNotEmpty) ...[
+            _MaintenanceSection(resets: resets, state: state),
+            const SizedBox(height: 24),
+          ],
           if (state.settingsLoading && state.vacuumSettings.isEmpty)
             const Center(
               child: Padding(
@@ -103,7 +112,9 @@ class _SettingsPageState extends State<SettingsPage> {
               message: state.settingsError!,
               onRetry: state.refreshVacuumSettings,
             )
-          else if (groups.isEmpty && unavailableSettings.isEmpty)
+          else if (groups.isEmpty &&
+              unavailableSettings.isEmpty &&
+              (_query.isNotEmpty || resets.isEmpty))
             if (_query.isEmpty)
               _EmptySettings(
                 message:
@@ -288,6 +299,182 @@ class _SettingsPageState extends State<SettingsPage> {
       ),
     );
     if (name != null) await state.renameVacuum(name);
+  }
+}
+
+/// Reset buttons for the parts that wear out, kept at the top of settings so
+/// a counter can be reset straight after a part is replaced or cleaned.
+class _MaintenanceSection extends StatelessWidget {
+  const _MaintenanceSection({required this.resets, required this.state});
+
+  final List<VacuumSetting> resets;
+  final AppState state;
+
+  @override
+  Widget build(BuildContext context) => Column(
+    key: const ValueKey('maintenance-resets'),
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Row(
+        children: [
+          const Icon(Icons.restart_alt_rounded, color: fern, size: 22),
+          const SizedBox(width: 9),
+          Text('Maintenance', style: Theme.of(context).textTheme.titleLarge),
+        ],
+      ),
+      const SizedBox(height: 4),
+      Text(
+        'Reset a counter after you replace or clean that part.',
+        style: Theme.of(context).textTheme.bodyMedium,
+      ),
+      const SizedBox(height: 10),
+      SurfaceCard(
+        padding: EdgeInsets.zero,
+        child: Column(
+          children: [
+            for (var index = 0; index < resets.length; index++) ...[
+              _ConsumableTile(setting: resets[index], state: state),
+              if (index != resets.length - 1)
+                Divider(
+                  height: 1,
+                  indent: 20,
+                  endIndent: 20,
+                  color: ink.withValues(alpha: .08),
+                ),
+            ],
+          ],
+        ),
+      ),
+    ],
+  );
+}
+
+class _ConsumableTile extends StatelessWidget {
+  const _ConsumableTile({required this.setting, required this.state});
+
+  final VacuumSetting setting;
+  final AppState state;
+
+  IconData get _icon {
+    final name = setting.consumableName.toLowerCase();
+    if (name.contains('brush')) return Icons.cleaning_services_outlined;
+    if (name.contains('filter')) return Icons.filter_alt_outlined;
+    if (name.contains('sensor')) return Icons.sensors_outlined;
+    if (RegExp(r'mop|pad|water|tank|detergent').hasMatch(name)) {
+      return Icons.water_drop_outlined;
+    }
+    return Icons.build_outlined;
+  }
+
+  String? get _remaining {
+    final life = setting.lifeLeft;
+    final hours = setting.hoursLeft;
+    return switch ((life, hours)) {
+      (null, null) => null,
+      (final double life, null) => '${life.round()}% left',
+      (null, final double hours) => '${hours.round()} h left',
+      (final double life, final double hours) =>
+        '${life.round()}% left · ${hours.round()} h',
+    };
+  }
+
+  Future<void> _reset(BuildContext context) async {
+    final part = setting.consumableName;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Reset ${part.toLowerCase()}?'),
+        content: Text(
+          'Do this after you replace or clean the ${part.toLowerCase()}. '
+          'Its counter goes back to full.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Reset'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    try {
+      await state.resetConsumable(setting);
+      if (context.mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('$part reset')));
+      }
+    } catch (error) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(_message(error))));
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final busy = state.busySettingIds.contains(setting.entityId);
+    final remaining = _remaining;
+    final life = setting.lifeLeft;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+      child: Row(
+        children: [
+          Icon(_icon, color: ink.withValues(alpha: .7), size: 22),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  setting.consumableName,
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+                if (remaining != null)
+                  Text(
+                    remaining,
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      fontWeight: life != null && life <= 10
+                          ? FontWeight.w800
+                          : null,
+                    ),
+                  ),
+                if (life != null) ...[
+                  const SizedBox(height: 6),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(3),
+                    child: LinearProgressIndicator(
+                      value: life / 100,
+                      minHeight: 5,
+                      color: fern,
+                      backgroundColor: ink.withValues(alpha: .08),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(width: 14),
+          OutlinedButton.icon(
+            key: ValueKey('reset-${setting.entityId}'),
+            onPressed: busy ? null : () => _reset(context),
+            icon: busy
+                ? const SizedBox.square(
+                    dimension: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.restart_alt_rounded, size: 18),
+            label: const Text('Reset'),
+          ),
+        ],
+      ),
+    );
   }
 }
 
