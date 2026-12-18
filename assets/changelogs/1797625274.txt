@@ -1,0 +1,1 @@
+Android: robot alerts now keep coming after your phone restarts or Scrubby updates, without having to open the app first.
