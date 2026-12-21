@@ -614,6 +614,8 @@ class VacuumSetting {
     this.step,
     this.unit,
     this.available = true,
+    this.lifeLeft,
+    this.hoursLeft,
   });
 
   final String entityId;
@@ -627,7 +629,66 @@ class VacuumSetting {
   final String? unit;
   final bool available;
 
+  /// For a consumable reset button, the part's remaining life in percent,
+  /// read from its matching Home Assistant sensor.
+  final double? lifeLeft;
+
+  /// For a consumable reset button, the part's remaining use in hours.
+  final double? hoursLeft;
+
   bool get enabled => value == 'on';
+
+  /// Whether this is a button that resets a consumable's wear counter, such
+  /// as Dreame's "Reset Filter" or "Reset Main Brush".
+  bool get isConsumableReset => isConsumableResetButton(entityId, name, kind);
+
+  /// The part a consumable reset button resets, such as "Main brush".
+  String get consumableName {
+    final match = RegExp(r'\breset\s+', caseSensitive: false).firstMatch(name);
+    final label = (match == null ? name : name.substring(match.end))
+        .replaceFirst(RegExp(r'\s+counter$', caseSensitive: false), '')
+        .trim();
+    if (label.isEmpty) return name.trim();
+    final words = label.split(RegExp(r'\s+'));
+    return [
+      for (final (index, word) in words.indexed)
+        if (index == 0)
+          '${word[0].toUpperCase()}${word.substring(1)}'
+        else if (word.length > 1 && word == word.toUpperCase())
+          word
+        else
+          word.toLowerCase(),
+    ].join(' ');
+  }
+
+  /// This setting as it reads straight after its consumable was reset.
+  VacuumSetting afterReset() => VacuumSetting(
+    entityId: entityId,
+    name: name,
+    kind: kind,
+    value: value,
+    options: options,
+    minimum: minimum,
+    maximum: maximum,
+    step: step,
+    unit: unit,
+    available: available,
+    lifeLeft: lifeLeft == null ? null : 100,
+  );
+
+  static bool isConsumableResetButton(
+    String entityId,
+    String name,
+    VacuumSettingKind kind,
+  ) {
+    if (kind != VacuumSettingKind.action) return false;
+    final searchable = '${entityId.split('.').last} $name'.toLowerCase();
+    return searchable.contains('reset') &&
+        RegExp(
+          r'brush|filter|sensor|mop|pad|silver|detergent|tank|wheel|blade|'
+          r'dust|bag|scale|squeegee|deodori|consumable',
+        ).hasMatch(searchable);
+  }
 
   String get category {
     final searchable = '$entityId $name'.toLowerCase();
@@ -662,6 +723,8 @@ class VacuumSetting {
     step: step,
     unit: unit,
     available: available,
+    lifeLeft: lifeLeft,
+    hoursLeft: hoursLeft,
   );
 }
 
@@ -1867,6 +1930,21 @@ class HomeAssistantClient {
     if (deviceId == null || deviceId.isEmpty) return const [];
 
     const supportedDomains = {'switch', 'select', 'number', 'button'};
+    final sensors = <String, ({double value, String? unit})>{};
+    for (final entry in registry) {
+      if (entry['device_id']?.toString() != deviceId) continue;
+      final entityId = entry['entity_id']?.toString() ?? '';
+      if (!entityId.startsWith('sensor.')) continue;
+      final state = _states[entityId];
+      final value = double.tryParse(state?['state']?.toString() ?? '');
+      if (state == null || value == null) continue;
+      final attributes =
+          state['attributes'] as Map<String, dynamic>? ?? const {};
+      sensors[entityId.split('.').last] = (
+        value: value,
+        unit: attributes['unit_of_measurement']?.toString(),
+      );
+    }
     final settings = <VacuumSetting>[];
     for (final entry in registry) {
       if (entry['device_id']?.toString() != deviceId ||
@@ -1893,12 +1971,17 @@ class HomeAssistantClient {
         'number' => VacuumSettingKind.number,
         _ => VacuumSettingKind.action,
       };
+      final life = VacuumSetting.isConsumableResetButton(entityId, name, kind)
+          ? _consumableLife(entityId, sensors)
+          : null;
       settings.add(
         VacuumSetting(
           entityId: entityId,
           name: name,
           kind: kind,
           value: state['state']?.toString() ?? 'unknown',
+          lifeLeft: life?.lifeLeft,
+          hoursLeft: life?.hoursLeft,
           options: (attributes['options'] as List<dynamic>? ?? const [])
               .map((option) => option.toString())
               .toList(growable: false),
@@ -1906,8 +1989,11 @@ class HomeAssistantClient {
           maximum: (attributes['max'] as num?)?.toDouble(),
           step: (attributes['step'] as num?)?.toDouble(),
           unit: attributes['unit_of_measurement']?.toString(),
+          // A button's state is when it was last pressed, so a button that
+          // has never been pressed reads as unknown but still works.
           available:
-              state['state'] != 'unavailable' && state['state'] != 'unknown',
+              state['state'] != 'unavailable' &&
+              (domain == 'button' || state['state'] != 'unknown'),
         ),
       );
     }
@@ -2003,6 +2089,45 @@ class HomeAssistantClient {
       return score(a).compareTo(score(b));
     });
     return candidates.firstOrNull;
+  }
+
+  /// Finds the life sensors that belong to a reset button. Dreame names them
+  /// after the button, so `button.robot_reset_main_brush` pairs with
+  /// `sensor.robot_main_brush_left` and `sensor.robot_main_brush_time_left`,
+  /// and `button.robot_reset_sensor` with `sensor.robot_sensor_dirty_left`.
+  static ({double? lifeLeft, double? hoursLeft})? _consumableLife(
+    String buttonEntityId,
+    Map<String, ({double value, String? unit})> sensors,
+  ) {
+    final objectId = buttonEntityId.split('.').last;
+    final resetAt = objectId.indexOf('reset_');
+    if (resetAt < 0) return null;
+    final part =
+        objectId.substring(0, resetAt) + objectId.substring(resetAt + 6);
+    bool isTime(String key) => key.endsWith('_time_left');
+    String? find(String exact, bool Function(String key) matches) =>
+        sensors.containsKey(exact)
+        ? exact
+        : sensors.keys
+              .where((key) => key.startsWith('${part}_') && matches(key))
+              .firstOrNull;
+    final life =
+        sensors[find(
+          '${part}_left',
+          (key) => key.endsWith('_left') && !isTime(key),
+        )];
+    final time = sensors[find('${part}_time_left', isTime)];
+    final lifeLeft = life != null && (life.unit == null || life.unit == '%')
+        ? life.value.clamp(0, 100).toDouble()
+        : null;
+    final hoursLeft = switch (time?.unit) {
+      'h' => time!.value,
+      'min' => time!.value / 60,
+      'd' => time!.value * 24,
+      _ => null,
+    };
+    if (lifeLeft == null && hoursLeft == null) return null;
+    return (lifeLeft: lifeLeft, hoursLeft: hoursLeft);
   }
 
   String _settingName(String rawName, String vacuumEntityId) {

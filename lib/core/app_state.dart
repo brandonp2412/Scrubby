@@ -921,6 +921,38 @@ class AppState extends ChangeNotifier {
         value: 'on',
       ),
       const VacuumSetting(
+        entityId: 'button.orbit_reset_main_brush',
+        name: 'Reset Main Brush',
+        kind: VacuumSettingKind.action,
+        value: '2026-11-02T09:15:00+00:00',
+        lifeLeft: 64,
+        hoursLeft: 192,
+      ),
+      const VacuumSetting(
+        entityId: 'button.orbit_reset_side_brush',
+        name: 'Reset Side Brush',
+        kind: VacuumSettingKind.action,
+        value: '2026-11-02T09:15:00+00:00',
+        lifeLeft: 38,
+        hoursLeft: 76,
+      ),
+      const VacuumSetting(
+        entityId: 'button.orbit_reset_filter',
+        name: 'Reset Filter',
+        kind: VacuumSettingKind.action,
+        value: '2026-11-02T09:15:00+00:00',
+        lifeLeft: 12,
+        hoursLeft: 18,
+      ),
+      const VacuumSetting(
+        entityId: 'button.orbit_reset_sensor',
+        name: 'Reset Sensor',
+        kind: VacuumSettingKind.action,
+        value: '2026-11-02T09:15:00+00:00',
+        lifeLeft: 80,
+        hoursLeft: 24,
+      ),
+      const VacuumSetting(
         entityId: 'number.orbit_drying_time',
         name: 'Mop drying time',
         kind: VacuumSettingKind.number,
@@ -1020,6 +1052,19 @@ class AppState extends ChangeNotifier {
       busySettingIds.remove(setting.entityId);
       notifyListeners();
     }
+  }
+
+  /// Presses a consumable's reset button, then shows its life as full.
+  Future<void> resetConsumable(VacuumSetting setting) async {
+    if (busySettingIds.contains(setting.entityId)) return;
+    final targetVacuumId = vacuum.entityId;
+    await setVacuumSetting(setting, null);
+    final settings = _vacuumSettings[targetVacuumId];
+    final index =
+        settings?.indexWhere((item) => item.entityId == setting.entityId) ?? -1;
+    if (settings == null || index < 0) return;
+    settings[index] = settings[index].afterReset();
+    notifyListeners();
   }
 
   Future<void> toggleCleaning() async {

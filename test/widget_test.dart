@@ -2356,6 +2356,9 @@ void main() {
     expect(find.text('Clean carpets first'), findsOneWidget);
     expect(find.text('Carpet boost'), findsOneWidget);
 
+    // Maintenance resets sit above the carpet settings now.
+    await tester.ensureVisible(find.text('Intensive'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Intensive'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Adaptation').last);
@@ -2372,9 +2375,13 @@ void main() {
           matching: find.byType(Row),
         )
         .first;
-    await tester.tap(
-      find.descendant(of: cleanFirstRow, matching: find.byType(Switch)),
+    final cleanFirstSwitch = find.descendant(
+      of: cleanFirstRow,
+      matching: find.byType(Switch),
     );
+    await tester.ensureVisible(cleanFirstSwitch);
+    await tester.pumpAndSettle();
+    await tester.tap(cleanFirstSwitch);
     await tester.pumpAndSettle();
     expect(
       state.vacuumSettings
@@ -2464,6 +2471,168 @@ void main() {
     await tester.pump();
     expect(find.text('Water volume'), findsOneWidget);
     expect(find.text('Carpet boost'), findsOneWidget);
+  });
+
+  testWidgets('puts consumable resets at the top of settings', (
+    WidgetTester tester,
+  ) async {
+    final state = AppState(secureStorage: const _FakeSecureStorage())
+      ..startDemo();
+    await tester.binding.setSurfaceSize(const Size(800, 1400));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ListenableBuilder(
+            listenable: state,
+            builder: (context, _) => SettingsPage(state: state),
+          ),
+        ),
+      ),
+    );
+
+    expect(find.text('Maintenance'), findsOneWidget);
+    expect(find.text('Main brush'), findsOneWidget);
+    expect(find.text('Side brush'), findsOneWidget);
+    expect(find.text('Filter'), findsOneWidget);
+    expect(find.text('Sensor'), findsOneWidget);
+    expect(find.text('12% left · 18 h'), findsOneWidget);
+    expect(find.text('Reset Filter'), findsNothing);
+    expect(find.text('Run'), findsNothing);
+    expect(
+      tester.getTopLeft(find.text('Maintenance')).dy,
+      lessThan(
+        tester.getTopLeft(find.byKey(const ValueKey('settings-search'))).dy,
+      ),
+    );
+
+    const filterButton = ValueKey('reset-button.orbit_reset_filter');
+    await tester.tap(find.byKey(filterButton));
+    await tester.pumpAndSettle();
+    expect(find.text('Reset filter?'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(find.text('12% left · 18 h'), findsOneWidget);
+
+    await tester.tap(find.byKey(filterButton));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Reset'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('100% left'), findsOneWidget);
+    expect(find.text('Filter reset'), findsOneWidget);
+    expect(
+      state.vacuumSettings
+          .firstWhere(
+            (setting) => setting.entityId == 'button.orbit_reset_filter',
+          )
+          .lifeLeft,
+      100,
+    );
+  });
+
+  test('names consumable reset buttons by the part they reset', () {
+    const brush = VacuumSetting(
+      entityId: 'button.floorslut_reset_main_brush',
+      name: 'FloorSlut Reset Main Brush',
+      kind: VacuumSettingKind.action,
+      value: 'unknown',
+    );
+    const warning = VacuumSetting(
+      entityId: 'button.floorslut_clear_warning',
+      name: 'Clear Warning',
+      kind: VacuumSettingKind.action,
+      value: 'unknown',
+    );
+    const wifi = VacuumSetting(
+      entityId: 'button.floorslut_reset_wifi',
+      name: 'Reset WiFi',
+      kind: VacuumSettingKind.action,
+      value: 'unknown',
+    );
+    expect(brush.isConsumableReset, isTrue);
+    expect(brush.consumableName, 'Main brush');
+    expect(warning.isConsumableReset, isFalse);
+    expect(wifi.isConsumableReset, isFalse);
+  });
+
+  test('pairs reset buttons with their life sensors', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    Map<String, Object?> state(String id, String value, [String? unit]) => {
+      'entity_id': id,
+      'state': value,
+      'attributes': {'unit_of_measurement': ?unit},
+    };
+    final states = [
+      {
+        'entity_id': 'vacuum.floorslut',
+        'state': 'docked',
+        'attributes': {'friendly_name': 'FloorSlut'},
+      },
+      state('button.floorslut_reset_main_brush', 'unknown'),
+      state('button.floorslut_reset_sensor', '2026-11-02T09:15:00+00:00'),
+      state('button.floorslut_reset_filter', '2026-11-02T09:15:00+00:00'),
+      state('sensor.floorslut_main_brush_left', '64', '%'),
+      state('sensor.floorslut_main_brush_time_left', '192', 'h'),
+      state('sensor.floorslut_sensor_dirty_left', '80', '%'),
+      state('sensor.floorslut_sensor_dirty_time_left', '24', 'h'),
+      state('sensor.floorslut_secondary_filter_left', '5', '%'),
+    ];
+    server.listen((request) async {
+      final socket = await WebSocketTransformer.upgrade(request);
+      socket.add(jsonEncode({'type': 'auth_required'}));
+      socket.listen((rawMessage) {
+        final message =
+            jsonDecode(rawMessage as String) as Map<String, dynamic>;
+        if (message['type'] == 'auth') {
+          socket.add(jsonEncode({'type': 'auth_ok'}));
+          return;
+        }
+        socket.add(
+          jsonEncode({
+            'id': message['id'],
+            'type': 'result',
+            'success': true,
+            'result': switch (message['type']) {
+              'get_states' => states,
+              'get_config' => {'location_name': 'Test Home'},
+              'config/entity_registry/list' => [
+                for (final item in states)
+                  {'entity_id': item['entity_id'], 'device_id': 'robot'},
+              ],
+              _ => null,
+            },
+          }),
+        );
+      });
+    });
+
+    final client = HomeAssistantClient(
+      'http://${server.address.address}:${server.port}',
+      'test-token',
+    );
+    addTearDown(client.close);
+    await client.connect();
+    await client.fetchVacuums();
+
+    final settings = {
+      for (final setting in await client.fetchVacuumSettings(
+        'vacuum.floorslut',
+      ))
+        setting.entityId: setting,
+    };
+    final brush = settings['button.floorslut_reset_main_brush']!;
+    expect(brush.isConsumableReset, isTrue);
+    expect(brush.available, isTrue, reason: 'a never-pressed button is usable');
+    expect(brush.lifeLeft, 64);
+    expect(brush.hoursLeft, 192);
+    final sensor = settings['button.floorslut_reset_sensor']!;
+    expect(sensor.lifeLeft, 80);
+    expect(sensor.hoursLeft, 24);
+    final filter = settings['button.floorslut_reset_filter']!;
+    expect(filter.lifeLeft, isNull);
+    expect(filter.hoursLeft, isNull);
   });
 }
 
