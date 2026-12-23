@@ -1,0 +1,1 @@
+Consumable reset buttons move to the top of settings instead of the bottom of a page (#17).

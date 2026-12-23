@@ -1,1 +1,1 @@
-Android: robot alerts now keep coming after your phone restarts or Scrubby updates, without having to open the app first.
+Consumable reset buttons move to the top of settings instead of the bottom of a page (#17).
