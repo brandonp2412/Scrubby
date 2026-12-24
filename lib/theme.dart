@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 // Kept as semantic aliases because these colors are shared throughout the app.
 // The palette itself is intentionally neutral.

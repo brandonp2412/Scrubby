@@ -17,7 +17,7 @@ if (releaseKeystorePropertiesFile.exists()) {
 
 android {
     namespace = "app.scrubby.scrubby"
-    compileSdk = flutter.compileSdkVersion
+    compileSdk = 37
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
