@@ -385,6 +385,32 @@ class SegmentCleaningCapability {
   bool get supportsRepeats => maximumRepeats > minimumRepeats;
 }
 
+/// The latest messages in one robot's Dreame inbox, oldest first.
+class DreameInbox {
+  const DreameInbox({required this.entityId, required this.messages});
+
+  static const statePrefix = 'scrubby_messages.';
+  static const updatedEventType = 'scrubby_messages_updated';
+
+  final String entityId;
+  final List<DreameNotification> messages;
+
+  static DreameInbox? fromData(Object? data) {
+    if (data is! Map<String, dynamic>) return null;
+    final entityId = data['vacuum_entity_id']?.toString() ?? '';
+    final messages = data['messages'];
+    if (entityId.isEmpty || messages is! List) return null;
+    return DreameInbox(
+      entityId: entityId,
+      messages: messages.reversed
+          .whereType<Map<String, dynamic>>()
+          .map((item) => DreameNotification.fromInboxMessage(entityId, item))
+          .nonNulls
+          .toList(growable: false),
+    );
+  }
+}
+
 enum DreameNotificationCategory {
   cleanup,
   consumable,
@@ -395,7 +421,7 @@ enum DreameNotificationCategory {
 
 /// A notification emitted by Tasshack's Dreame Home Assistant integration.
 ///
-/// The integration fires five event types on the HA event bus. Keeping the
+/// The integration fires these event types on the HA event bus. Keeping the
 /// parser here makes the WebSocket boundary explicit and lets the native
 /// notification layer remain independent from Home Assistant JSON.
 class DreameNotification {
@@ -405,6 +431,9 @@ class DreameNotification {
     required this.title,
     required this.body,
     this.code,
+    this.source,
+    this.messageId,
+    this.sentAt,
   });
 
   static const supportedEventTypes = <String>{
@@ -413,6 +442,8 @@ class DreameNotification {
     'dreame_vacuum_information',
     'dreame_vacuum_warning',
     'dreame_vacuum_error',
+    'dreame_vacuum_low_water',
+    'dreame_vacuum_drainage_status',
   };
 
   final DreameNotificationCategory category;
@@ -420,6 +451,83 @@ class DreameNotification {
   final String title;
   final String body;
   final int? code;
+
+  /// The robot condition behind this notification, used to recognise the same
+  /// condition arriving both as an integration event and as an inbox message.
+  final String? source;
+
+  /// Identifies a message from the Dreame app's inbox. Null for events.
+  final String? messageId;
+  final DateTime? sentAt;
+
+  static const _consumableServices = <String, String>{
+    '9': 'mainbrush',
+    '10': 'sidebrush',
+    '11': 'filter',
+    '16': 'sensor',
+    '17': 'tankfilter',
+    '18': 'moppad',
+    '19': 'silverion',
+    '20': 'detergent',
+    '24': 'squeegee',
+    '25': 'dirtywaterchannel',
+    '26': 'onboarddirtywatertank',
+    '29': 'deodorizer',
+    '30': 'wheel',
+    '31': 'scaleinhibitor',
+    '32': 'fluffingroller',
+    '33': 'rollermopfilter',
+    '35': 'wateroutletfilter',
+  };
+
+  /// Parses a message published by the scrubby_messages component. Messages of
+  /// an unknown kind are still shown, because the Dreame app showed them too.
+  static DreameNotification? fromInboxMessage(
+    String entityId,
+    Map<String, dynamic> message,
+  ) {
+    final id = message['id']?.toString() ?? '';
+    if (id.isEmpty) return null;
+    final text = message['text']?.toString().trim() ?? '';
+    final value = message['value']?.toString();
+    final consumable = _consumableServices[message['siid']?.toString()];
+    final origin = [
+      message['siid'],
+      message['piid'],
+      message['eiid'],
+    ].join('.');
+    final source = switch (origin) {
+      '2.2.0' => 'fault:$value',
+      '4.41.0' => 'water:$value',
+      '4.60.0' => 'drainage:$value',
+      '4.0.2' => 'completed',
+      _ => consumable == null ? null : 'consumable:$consumable',
+    };
+    final (category, title) = switch (source?.split(':').first) {
+      'completed' => (DreameNotificationCategory.cleanup, 'Cleanup completed'),
+      'consumable' => (
+        DreameNotificationCategory.consumable,
+        'Maintenance needed',
+      ),
+      'water' => (DreameNotificationCategory.warning, 'Clean water tank'),
+      'drainage' => (DreameNotificationCategory.warning, 'Water drainage'),
+      _ when _integer(message['type']) == 1 => (
+        DreameNotificationCategory.error,
+        'Robot error',
+      ),
+      _ => (DreameNotificationCategory.warning, 'Robot message'),
+    };
+    return DreameNotification(
+      category: category,
+      entityId: entityId,
+      title: title,
+      body: text.isEmpty ? 'Open the Dreame app for details.' : text,
+      code: _integer(value),
+      source: source,
+      messageId: id,
+      sentAt: DateTime.tryParse(message['sent_at']?.toString() ?? ''),
+    );
+  }
 
   static DreameNotification? fromHomeAssistantEvent(
     Map<String, dynamic> event,
@@ -436,6 +544,7 @@ class DreameNotification {
         entityId: entityId,
         title: 'Maintenance needed',
         body: _consumableMessage(data['consumable']?.toString()),
+        source: 'consumable:${_eventKey(data['consumable']?.toString())}',
       ),
       'information' => _informationNotification(entityId, data),
       'warning' => _warningNotification(entityId, data),
@@ -448,10 +557,35 @@ class DreameNotification {
           fallback: 'Robot error',
         ),
         code: _integer(data['code']),
+        source: _codeSource('fault', data['code']),
+      ),
+      'low_water' => DreameNotification(
+        category: DreameNotificationCategory.warning,
+        entityId: entityId,
+        title: 'Clean water tank',
+        body: _eventDescription(
+          data['low_water']?.toString(),
+          fallback: 'Please fill the clean water tank.',
+        ),
+        code: _integer(data['code']),
+        source: _codeSource('water', data['code']),
+      ),
+      'drainage_status' => DreameNotification(
+        category: DreameNotificationCategory.warning,
+        entityId: entityId,
+        title: 'Water drainage',
+        body: data['drainage_status'] == true
+            ? 'Draining is complete.'
+            : 'Draining failed. Check the base station.',
+        // The integration reports success or failure, the inbox a status code.
+        source: data['drainage_status'] == true ? 'drainage:2' : 'drainage:3',
       ),
       _ => null,
     };
   }
+
+  static String? _codeSource(String kind, Object? code) =>
+      code == null ? null : '$kind:$code';
 
   static DreameNotification _taskNotification(
     String entityId,
@@ -477,6 +611,7 @@ class DreameNotification {
       entityId: entityId,
       title: 'Cleanup completed',
       body: details.isEmpty ? status : details.join(' · '),
+      source: 'completed',
     );
   }
 
@@ -516,6 +651,7 @@ class DreameNotification {
       title: 'Robot warning',
       body: _eventDescription(value, fallback: 'Attention required'),
       code: _integer(data['code']),
+      source: _codeSource('fault', data['code']),
     );
   }
 
@@ -876,6 +1012,8 @@ class HomeAssistantClient {
   final List<Duration> reconnectDelays;
   final _vacuumUpdates = StreamController<List<VacuumEntity>>.broadcast();
   final _notificationUpdates = StreamController<DreameNotification>.broadcast();
+  final _inboxUpdates = StreamController<DreameInbox>.broadcast();
+  final Map<String, DreameInbox> _inboxes = {};
   final _connectionUpdates =
       StreamController<HomeAssistantConnectionStatus>.broadcast();
   final Map<String, Map<String, dynamic>> _states = {};
@@ -911,12 +1049,25 @@ class HomeAssistantClient {
   int _reconnectAttempts = 0;
   HomeAssistantConnectionStatus _connectionStatus =
       HomeAssistantConnectionStatus.connected;
-  int _nextCommandId = 9;
+  static const _metricSubscriptionId = 20;
+  int _nextCommandId = _metricSubscriptionId + 1;
   String _locationName = 'Home';
 
   Stream<List<VacuumEntity>> get vacuumUpdates => _vacuumUpdates.stream;
+  static const notificationEventTypes = <String>{
+    ...DreameNotification.supportedEventTypes,
+    DreameInbox.updatedEventType,
+  };
+
   Stream<DreameNotification> get notificationUpdates =>
       _notificationUpdates.stream;
+
+  /// Emits each inbox on every connection and whenever it changes, so messages
+  /// sent while disconnected are not lost.
+  Stream<DreameInbox> get inboxUpdates => _inboxUpdates.stream;
+
+  /// Inboxes received so far, for listeners attached after connecting.
+  Iterable<DreameInbox> get inboxes => _inboxes.values;
   Stream<HomeAssistantConnectionStatus> get connectionUpdates =>
       _connectionUpdates.stream;
   HomeAssistantConnectionStatus get connectionStatus => _connectionStatus;
@@ -998,8 +1149,7 @@ class HomeAssistantClient {
           notificationOnly &&
           hasStates &&
           metricSubscriptionReady &&
-          notificationSubscriptions ==
-              DreameNotification.supportedEventTypes.length;
+          notificationSubscriptions == notificationEventTypes.length;
       if ((dashboardReady || notificationsReady) && !ready.isCompleted) {
         ready.complete();
       }
@@ -1028,7 +1178,7 @@ class HomeAssistantClient {
                 }
                 final eventTypes = [
                   if (!notificationOnly) 'state_changed',
-                  ...DreameNotification.supportedEventTypes,
+                  ...notificationEventTypes,
                 ];
                 for (var index = 0; index < eventTypes.length; index++) {
                   channel.sink.add(
@@ -1086,7 +1236,7 @@ class HomeAssistantClient {
                     } else {
                       channel.sink.add(
                         jsonEncode({
-                          'id': 7,
+                          'id': _metricSubscriptionId,
                           'type': 'subscribe_trigger',
                           'trigger': {
                             'platform': 'state',
@@ -1095,7 +1245,7 @@ class HomeAssistantClient {
                         }),
                       );
                     }
-                  } else if (commandId == 7) {
+                  } else if (commandId == _metricSubscriptionId) {
                     metricSubscriptionReady = true;
                   } else {
                     notificationSubscriptions++;
@@ -1119,7 +1269,7 @@ class HomeAssistantClient {
                   }
                 }
               case 'event':
-                if (notificationOnly && data['id'] == 7) {
+                if (notificationOnly && data['id'] == _metricSubscriptionId) {
                   final trigger = data['event'] as Map<String, dynamic>?;
                   final variables =
                       trigger?['variables'] as Map<String, dynamic>?;
@@ -1291,13 +1441,29 @@ class HomeAssistantClient {
     }
     for (final state in _states.values) {
       _rememberCleaningMetric(state);
+      _readInboxState(state);
     }
+  }
+
+  void _readInboxState(Map<String, dynamic> state) {
+    final entityId = state['entity_id']?.toString() ?? '';
+    if (entityId.startsWith(DreameInbox.statePrefix)) {
+      _updateInbox(state['attributes']);
+    }
+  }
+
+  void _updateInbox(Object? data) {
+    final inbox = DreameInbox.fromData(data);
+    if (inbox == null) return;
+    _inboxes[inbox.entityId] = inbox;
+    _inboxUpdates.add(inbox);
   }
 
   void _replaceNotificationStates(List<dynamic> states) {
     _states.clear();
     for (final item in states) {
       if (item is! Map<String, dynamic>) continue;
+      _readInboxState(item);
       final entityId = item['entity_id'] as String?;
       if (entityId == null ||
           (!entityId.startsWith('vacuum.') &&
@@ -1318,9 +1484,23 @@ class HomeAssistantClient {
   void _handleEvent(Map<String, dynamic> message) {
     final rawEvent = message['event'] as Map<String, dynamic>?;
     if (rawEvent == null) return;
-    final event = _repairTaskMetrics(rawEvent);
+    if (rawEvent['event_type'] == DreameInbox.updatedEventType) {
+      _updateInbox(rawEvent['data']);
+      return;
+    }
+    final event = _repairTaskMetrics(_repairVacuumId(rawEvent));
     final notification = DreameNotification.fromHomeAssistantEvent(event);
     if (notification != null) {
+      // The integration repeats these after every Home Assistant restart until
+      // the robot clears its flag, even once the tank is full. The inbox has
+      // one message per alert, so it replaces them when it is available.
+      if (_inboxes.containsKey(notification.entityId) &&
+          const {
+            'dreame_vacuum_low_water',
+            'dreame_vacuum_drainage_status',
+          }.contains(event['event_type'])) {
+        return;
+      }
       talker.debug(
         'Received Home Assistant ${notification.category.name} event',
       );
@@ -1369,6 +1549,25 @@ class HomeAssistantClient {
       _scheduleAffectedMapRefreshes(entityId);
       _emitVacuumUpdate();
     }
+  }
+
+  /// The integration generates the entity ID in its events afresh. Because the
+  /// real one is taken, it usually reports `vacuum.robot_2` for `vacuum.robot`.
+  Map<String, dynamic> _repairVacuumId(Map<String, dynamic> event) {
+    final data = event['data'];
+    if (event['event_type'] == 'state_changed' ||
+        data is! Map<String, dynamic>) {
+      return event;
+    }
+    final entityId = data['entity_id']?.toString() ?? '';
+    final repaired = entityId.replaceFirst(RegExp(r'_\d+$'), '');
+    if (_states.containsKey(entityId) || !_states.containsKey(repaired)) {
+      return event;
+    }
+    return {
+      ...event,
+      'data': {...data, 'entity_id': repaired},
+    };
   }
 
   Map<String, dynamic> _repairTaskMetrics(Map<String, dynamic> event) {
@@ -1842,6 +2041,7 @@ class HomeAssistantClient {
     await _channel?.sink.close();
     await _vacuumUpdates.close();
     await _notificationUpdates.close();
+    await _inboxUpdates.close();
     await _connectionUpdates.close();
     if (_ownsHttpClient) _httpClient.close();
   }

@@ -53,3 +53,4 @@ app.*.map.json
 # Local test and profiling evidence
 /artifacts/
 /AGENTS.md
+__pycache__/

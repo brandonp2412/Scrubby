@@ -1,0 +1,11 @@
+{
+  "domain": "scrubby_messages",
+  "name": "Scrubby Messages",
+  "after_dependencies": ["dreame_vacuum"],
+  "codeowners": ["@brandonp2412"],
+  "documentation": "https://github.com/brandonp2412/scrubby/tree/main/home_assistant",
+  "integration_type": "service",
+  "iot_class": "cloud_polling",
+  "requirements": [],
+  "version": "1.0.0"
+}

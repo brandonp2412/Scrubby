@@ -24,7 +24,8 @@ Scrubby connects directly to your Home Assistant server. There are no ads, analy
 - Name rooms and clean them individually.
 - Create and manage cleaning schedules.
 - Change vacuum-specific settings available through Home Assistant.
-- Receive Dreame notifications on Android, including cleaning updates, maintenance reminders and errors.
+- Receive Dreame notifications on Android, including cleaning updates, water tank alerts, maintenance reminders and errors.
+- Receive every message from the Dreame app's inbox with the optional [Home Assistant component](home_assistant/README.md).
 - Receive notifications when scheduled cleans fail (requires an administrator token).
 
 ## Screenshots

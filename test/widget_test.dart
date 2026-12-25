@@ -1826,7 +1826,7 @@ void main() {
           .where((item) => item['type'] == 'subscribe_events')
           .map((item) => item['event_type'])
           .toSet();
-      expect(eventTypes, DreameNotification.supportedEventTypes.toSet());
+      expect(eventTypes, HomeAssistantClient.notificationEventTypes);
       expect(eventTypes, isNot(contains('state_changed')));
     },
   );

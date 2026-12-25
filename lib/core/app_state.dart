@@ -110,6 +110,8 @@ class VacuumNotificationRecord {
     required this.title,
     required this.body,
     required this.createdAt,
+    this.source,
+    this.messageId,
   });
 
   final DreameNotificationCategory category;
@@ -117,6 +119,19 @@ class VacuumNotificationRecord {
   final String title;
   final String body;
   final DateTime createdAt;
+  final String? source;
+  final String? messageId;
+
+  VacuumNotificationRecord withMessageId(String messageId) =>
+      VacuumNotificationRecord(
+        category: category,
+        entityId: entityId,
+        title: title,
+        body: body,
+        createdAt: createdAt,
+        source: source,
+        messageId: messageId,
+      );
 
   /// Home Assistant's persistent notification UI stores notifications in a
   /// map keyed by notification ID. Dreame's non-cleanup events represent those
@@ -143,6 +158,8 @@ class VacuumNotificationRecord {
     'title': title,
     'body': body,
     'created_at': createdAt.toIso8601String(),
+    'source': ?source,
+    'message_id': ?messageId,
   };
 
   factory VacuumNotificationRecord.fromJson(Map<String, dynamic> json) {
@@ -158,6 +175,8 @@ class VacuumNotificationRecord {
       createdAt:
           DateTime.tryParse(json['created_at']?.toString() ?? '') ??
           DateTime.now(),
+      source: json['source']?.toString(),
+      messageId: json['message_id']?.toString(),
     );
   }
 }
@@ -199,6 +218,8 @@ class AppState extends ChangeNotifier {
 
   StreamSubscription<List<VacuumEntity>>? _vacuumSubscription;
   StreamSubscription<DreameNotification>? _notificationSubscription;
+  StreamSubscription<DreameInbox>? _inboxSubscription;
+  Future<void> _inboxQueue = Future<void>.value();
   StreamSubscription<HomeAssistantConnectionStatus>? _connectionSubscription;
   Future<void> _lifecycleTransition = Future<void>.value();
   List<VacuumEntity> vacuums = [];
@@ -381,7 +402,7 @@ class AppState extends ChangeNotifier {
         }),
       );
       await _vacuumSubscription?.cancel();
-      await _notificationSubscription?.cancel();
+      await _stopListeningForNotifications();
       await _connectionSubscription?.cancel();
       await _client?.close();
       if (_disposed || generation != _restoreGeneration) {
@@ -390,9 +411,7 @@ class AppState extends ChangeNotifier {
       }
       _client = client;
       _vacuumSubscription = client.vacuumUpdates.listen(_applyVacuumUpdate);
-      _notificationSubscription = client.notificationUpdates.listen(
-        _showNotification,
-      );
+      _listenForNotifications(client);
       _connectionSubscription = client.connectionUpdates.listen(
         _updateConnectionStatus,
       );
@@ -636,11 +655,42 @@ class AppState extends ChangeNotifier {
     });
   }
 
+  void _listenForNotifications(HomeAssistantClient client) {
+    _notificationSubscription = client.notificationUpdates.listen(
+      _showNotification,
+    );
+    _inboxSubscription = client.inboxUpdates.listen(_queueInbox);
+    // The inbox usually arrives while connecting, before this subscription.
+    client.inboxes.toList().forEach(_queueInbox);
+  }
+
+  void _queueInbox(DreameInbox inbox) {
+    _inboxQueue = _inboxQueue.then(
+      (_) => deliverInboxMessages(
+        _secureStorage,
+        inbox,
+        (message) async => _showNotification(message),
+      ),
+    );
+  }
+
+  Future<void> _stopListeningForNotifications() async {
+    final notifications = _notificationSubscription;
+    final inboxes = _inboxSubscription;
+    _notificationSubscription = null;
+    _inboxSubscription = null;
+    await notifications?.cancel();
+    await inboxes?.cancel();
+    await _inboxQueue;
+  }
+
   void _showNotification(DreameNotification notification) {
     final now = DateTime.now();
-    final isDuplicate = notificationHistory.any(
-      (item) => isDuplicateVacuumNotification(
+    final match = notificationHistory.indexWhere(
+      (item) => isRecordedVacuumNotification(
         notification,
+        source: item.source,
+        recordMessageId: item.messageId,
         entityId: item.entityId,
         category: item.category,
         title: item.title,
@@ -649,14 +699,24 @@ class AppState extends ChangeNotifier {
         now: now,
       ),
     );
-    if (isDuplicate) return;
+    final messageId = notification.messageId;
+    if (match >= 0) {
+      final item = notificationHistory[match];
+      if (messageId != null && item.messageId == null) {
+        notificationHistory[match] = item.withMessageId(messageId);
+        unawaited(_persistNotificationHistory());
+      }
+      return;
+    }
     talker.info('Received ${notification.category.name} vacuum notification');
     final record = VacuumNotificationRecord(
       category: notification.category,
       entityId: notification.entityId,
       title: notification.title,
       body: notification.body,
-      createdAt: now,
+      createdAt: notification.sentAt?.toLocal() ?? now,
+      source: notification.source,
+      messageId: messageId,
     );
     final persistentIdentity = record.persistentIdentity;
     if (persistentIdentity != null) {
@@ -776,14 +836,11 @@ class AppState extends ChangeNotifier {
 
   Future<void> _enterBackground() async {
     if (isDemo || _client == null) return;
-    await _notificationSubscription?.cancel();
-    _notificationSubscription = null;
+    await _stopListeningForNotifications();
     await _client!.suspend();
     final started = await startBackgroundNotificationService();
     if (!started) {
-      _notificationSubscription = _client!.notificationUpdates.listen(
-        _showNotification,
-      );
+      _listenForNotifications(_client!);
       await _client!.resume();
       talker.warning(
         'Background service unavailable; restored foreground connection',
@@ -799,9 +856,7 @@ class AppState extends ChangeNotifier {
     await stopBackgroundNotificationService();
     await _reloadNotificationHistory();
     if (_client != null && _notificationSubscription == null) {
-      _notificationSubscription = _client!.notificationUpdates.listen(
-        _showNotification,
-      );
+      _listenForNotifications(_client!);
       await _client!.resume();
     }
     _client?.refreshMaps();
@@ -814,8 +869,7 @@ class AppState extends ChangeNotifier {
     talker.info('Started demo mode');
     _vacuumSubscription?.cancel();
     _vacuumSubscription = null;
-    _notificationSubscription?.cancel();
-    _notificationSubscription = null;
+    unawaited(_stopListeningForNotifications());
     _connectionSubscription?.cancel();
     _connectionSubscription = null;
     _client?.close();
@@ -1529,16 +1583,14 @@ class AppState extends ChangeNotifier {
     talker.warning('Home Assistant session expired; returning to sign in');
     _client = null;
     final vacuumSubscription = _vacuumSubscription;
-    final notificationSubscription = _notificationSubscription;
     final connectionSubscription = _connectionSubscription;
     _vacuumSubscription = null;
-    _notificationSubscription = null;
     _connectionSubscription = null;
 
     await stopBackgroundNotificationService();
     await _secureStorage.delete(key: _tokenKey);
     await vacuumSubscription?.cancel();
-    await notificationSubscription?.cancel();
+    await _stopListeningForNotifications();
     await connectionSubscription?.cancel();
     await client.close();
 
@@ -1565,6 +1617,8 @@ class AppState extends ChangeNotifier {
     ++_restoreGeneration;
     _restoreRetry?.cancel();
     await stopBackgroundNotificationService();
+    // Stop first so a late message cannot write history back after deletion.
+    await _stopListeningForNotifications();
     await _secureStorage.delete(key: _urlKey);
     await _secureStorage.delete(key: _tokenKey);
     await _secureStorage.delete(key: _roomLabelsKey);
@@ -1572,10 +1626,9 @@ class AppState extends ChangeNotifier {
     await _secureStorage.delete(key: _notificationVacuumNamesKey);
     await _secureStorage.delete(key: _scheduleOrderKey);
     await _secureStorage.delete(key: _notificationHistoryKey);
+    await _secureStorage.delete(key: seenInboxMessagesKey);
     await _vacuumSubscription?.cancel();
     _vacuumSubscription = null;
-    await _notificationSubscription?.cancel();
-    _notificationSubscription = null;
     await _connectionSubscription?.cancel();
     _connectionSubscription = null;
     await _client?.close();
@@ -1686,6 +1739,7 @@ class AppState extends ChangeNotifier {
     _restoreRetry?.cancel();
     _vacuumSubscription?.cancel();
     _notificationSubscription?.cancel();
+    _inboxSubscription?.cancel();
     _connectionSubscription?.cancel();
     _client?.close();
     _mapRevision.dispose();

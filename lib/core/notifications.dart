@@ -54,6 +54,83 @@ bool isDuplicateVacuumNotification(
       notificationDuplicateWindow(notification);
 }
 
+/// Whether an already recorded notification covers [notification].
+///
+/// The integration's events arrive immediately and the Dreame inbox follows
+/// within a minute, so most conditions are reported twice. Each inbox message
+/// may be covered by one event record only: [recordMessageId] is set once a
+/// record has been matched, so a second message is still shown.
+bool isRecordedVacuumNotification(
+  DreameNotification notification, {
+  required String entityId,
+  required DreameNotificationCategory category,
+  required String title,
+  required String body,
+  required DateTime createdAt,
+  String? source,
+  String? recordMessageId,
+  DateTime? now,
+}) {
+  final messageId = notification.messageId;
+  if (messageId != null && messageId == recordMessageId) return true;
+  final time = notification.sentAt ?? now ?? DateTime.now();
+  final sameCondition =
+      entityId == notification.entityId &&
+      source != null &&
+      source == notification.source &&
+      time.difference(createdAt).abs() <
+          (notification.category == DreameNotificationCategory.consumable
+              ? const Duration(hours: 24)
+              : const Duration(minutes: 5));
+  if (messageId != null) return recordMessageId == null && sameCondition;
+  if (recordMessageId != null && sameCondition) return true;
+  return isDuplicateVacuumNotification(
+    notification,
+    entityId: entityId,
+    category: category,
+    title: title,
+    body: body,
+    createdAt: createdAt,
+    now: now,
+  );
+}
+
+const seenInboxMessagesKey = 'notification_seen_messages';
+
+/// Passes every message not handled before to [deliver], oldest first.
+///
+/// The first inbox seen for a robot only sets the starting point, so signing in
+/// does not replay old messages. IDs are saved after delivery: an interruption
+/// repeats a message rather than losing it.
+Future<void> deliverInboxMessages(
+  FlutterSecureStorage storage,
+  DreameInbox inbox,
+  Future<void> Function(DreameNotification) deliver,
+) async {
+  try {
+    final saved = jsonDecode(
+      await storage.read(key: seenInboxMessagesKey) ?? '{}',
+    );
+    final all = saved is Map<String, dynamic> ? saved : <String, dynamic>{};
+    final previous = all[inbox.entityId];
+    final seen = previous is List ? previous.map((id) => '$id').toList() : null;
+    final fresh = inbox.messages
+        .where((message) => !(seen?.contains(message.messageId) ?? false))
+        .toList(growable: false);
+    if (seen != null) {
+      if (fresh.isEmpty) return;
+      for (final message in fresh) {
+        await deliver(message);
+      }
+    }
+    final ids = [...?seen, for (final message in fresh) message.messageId!];
+    all[inbox.entityId] = ids.length > 50 ? ids.sublist(ids.length - 50) : ids;
+    await storage.write(key: seenInboxMessagesKey, value: jsonEncode(all));
+  } catch (error, stackTrace) {
+    talker.handle(error, stackTrace, 'Could not process Dreame inbox');
+  }
+}
+
 bool get _supportsAndroidService => !kIsWeb && runtime_platform.isAndroidHost;
 
 Future<void> configureBackgroundNotificationService() async {
@@ -166,6 +243,7 @@ Future<void> _backgroundServiceEntrypoint(ServiceInstance service) async {
     await service.setAsForegroundService();
   }
   StreamSubscription<DreameNotification>? notifications;
+  StreamSubscription<DreameInbox>? inboxes;
   HomeAssistantClient? client;
   var stopping = false;
 
@@ -173,6 +251,7 @@ Future<void> _backgroundServiceEntrypoint(ServiceInstance service) async {
     if (stopping) return;
     stopping = true;
     await notifications?.cancel();
+    await inboxes?.cancel();
     await client?.close();
     await service.stopSelf();
     talker.info('Background notification service stopped');
@@ -210,35 +289,46 @@ Future<void> _backgroundServiceEntrypoint(ServiceInstance service) async {
       'Background service connected; monitoring Dreame notification events',
     );
     var notificationQueue = Future<void>.value();
-    notifications = client.notificationUpdates.listen((notification) {
+    Future<void> deliver(DreameNotification notification) async {
       talker.info('Received ${notification.category.name} vacuum notification');
-      notificationQueue = notificationQueue.then((_) async {
-        try {
-          final shouldNotify = await _recordBackgroundNotification(
-            storage,
-            notification,
-          );
-          if (!shouldNotify) return;
-          await LocalVacuumNotificationPresenter.instance.show(
-            notification,
-            vacuumName: names[notification.entityId],
-          );
-        } catch (error, stackTrace) {
-          talker.handle(
-            error,
-            stackTrace,
-            'Could not process background vacuum notification',
-          );
-        }
-      });
+      try {
+        final shouldNotify = await recordBackgroundNotification(
+          storage,
+          notification,
+        );
+        if (!shouldNotify) return;
+        await LocalVacuumNotificationPresenter.instance.show(
+          notification,
+          vacuumName: names[notification.entityId],
+        );
+      } catch (error, stackTrace) {
+        talker.handle(
+          error,
+          stackTrace,
+          'Could not process background vacuum notification',
+        );
+      }
+    }
+
+    void queueInbox(DreameInbox inbox) {
+      notificationQueue = notificationQueue.then(
+        (_) => deliverInboxMessages(storage, inbox, deliver),
+      );
+    }
+
+    notifications = client.notificationUpdates.listen((notification) {
+      notificationQueue = notificationQueue.then((_) => deliver(notification));
     });
+    inboxes = client.inboxUpdates.listen(queueInbox);
+    client.inboxes.toList().forEach(queueInbox);
   } catch (error, stackTrace) {
     talker.handle(error, stackTrace, 'Background notification service failed');
     await stop();
   }
 }
 
-Future<bool> _recordBackgroundNotification(
+@visibleForTesting
+Future<bool> recordBackgroundNotification(
   FlutterSecureStorage storage,
   DreameNotification notification,
 ) async {
@@ -248,7 +338,7 @@ Future<bool> _recordBackgroundNotification(
         jsonDecode(await storage.read(key: _notificationHistoryKey) ?? '[]')
             as List<dynamic>;
     final records = saved.whereType<Map<String, dynamic>>().toList();
-    final duplicate = records.any((record) {
+    final match = records.indexWhere((record) {
       final recordedAt = DateTime.tryParse(
         record['created_at']?.toString() ?? '',
       );
@@ -257,8 +347,10 @@ Future<bool> _recordBackgroundNotification(
         (value) => value.name == record['category'],
         orElse: () => DreameNotificationCategory.information,
       );
-      return isDuplicateVacuumNotification(
+      return isRecordedVacuumNotification(
         notification,
+        source: record['source']?.toString(),
+        recordMessageId: record['message_id']?.toString(),
         entityId: record['entity_id']?.toString() ?? '',
         category: category,
         title: record['title']?.toString() ?? '',
@@ -267,13 +359,25 @@ Future<bool> _recordBackgroundNotification(
         now: now,
       );
     });
-    if (duplicate) return false;
+    final messageId = notification.messageId;
+    if (match >= 0) {
+      if (messageId != null && records[match]['message_id'] == null) {
+        records[match]['message_id'] = messageId;
+        await storage.write(
+          key: _notificationHistoryKey,
+          value: jsonEncode(records),
+        );
+      }
+      return false;
+    }
     records.insert(0, {
       'category': notification.category.name,
       'entity_id': notification.entityId,
       'title': notification.title,
       'body': notification.body,
-      'created_at': now.toIso8601String(),
+      'created_at': (notification.sentAt?.toLocal() ?? now).toIso8601String(),
+      'source': ?notification.source,
+      'message_id': ?messageId,
     });
     await storage.write(
       key: _notificationHistoryKey,
@@ -441,7 +545,8 @@ class LocalVacuumNotificationPresenter implements VacuumNotificationPresenter {
       // The UI and Android foreground-service isolates can overlap briefly
       // while the app is changing lifecycle state.  A stable ID means that an
       // event received by both replaces the first native notification instead
-      // of showing it twice.
+      // of showing it twice. The ID changes over time so that a condition
+      // returning while its old notification is still showing alerts again.
       id: _notificationId(notification),
       title: title,
       body: notification.body,
@@ -475,6 +580,9 @@ class LocalVacuumNotificationPresenter implements VacuumNotificationPresenter {
       notification.title,
       notification.body,
       notification.code,
+      notification.messageId ??
+          DateTime.now().millisecondsSinceEpoch ~/
+              const Duration(minutes: 10).inMilliseconds,
     ].join('\u0000');
     var hash = 0x811c9dc5;
     for (final codeUnit in value.codeUnits) {
